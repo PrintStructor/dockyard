@@ -1,41 +1,37 @@
-# Example systemd user service for running DOCKYARD Touch HMI (800x480)
-# as a lightweight KlipperScreen / HelixScreen replacement on a Raspberry Pi 5" LCD.
+# Systemd service for running DOCKYARD 800x480 Touch HMI on a Raspberry Pi DSI/HDMI LCD
+# via Xorg (xinit) — compatible with vc4-fkms-v3d & vc4-kms-v3d (Debian 12 Bookworm / Klipper OS).
 #
-# Install on the printer Pi:
-#   mkdir -p ~/.config/systemd/user
-#   cp deploy/dockyard-kiosk.service.example ~/.config/systemd/user/dockyard-kiosk.service
-#   # Adjust --printer=<id> and URL to match your DOCKYARD host & printer profile ID
-#   systemctl --user daemon-reload
-#   systemctl --user enable --now dockyard-kiosk.service
+# Recommended installation (one command on the Pi):
+#   sudo ~/dockyard/deploy/install-kiosk.sh --printer=stormtrooper
 #
-# Tip: Disable KlipperScreen first if installed:
-#   sudo systemctl disable --now KlipperScreen
+# Rollback to HelixScreen at any time:
+#   sudo ~/dockyard/deploy/install-kiosk.sh --restore-helix
 
 [Unit]
 Description=DOCKYARD 800x480 Touch HMI Kiosk
-After=network-online.target graphical-session.target dockyard.service
-Wants=network-online.target
+StartLimitIntervalSec=0
+After=systemd-user-sessions.service plymouth-quit-wait.service network-online.target moonraker.service
+Wants=dbus.socket systemd-logind.service network-online.target
+After=dbus.socket systemd-logind.service
+ConditionPathExists=/dev/tty0
 
 [Service]
 Type=simple
-Environment=DISPLAY=:0
-Environment=XAUTHORITY=%h/.Xauthority
-# Pin this display strictly to one printer (?printer=<id>), lock kiosk chrome (?lock=1),
-# hide cursor (?cursor=0), and enable 5-minute idle screensaver (?sleep=300).
-ExecStart=/usr/bin/chromium-browser \
-  --kiosk \
-  --noerrdialogs \
-  --disable-infobars \
-  --disable-pinch \
-  --overscroll-history-navigation=0 \
-  --check-for-update-interval=31536000 \
-  --disable-session-crashed-bubble \
-  --autoplay-policy=no-user-gesture-required \
-  --window-size=800,480 \
-  --window-position=0,0 \
-  "http://127.0.0.1:4173/?touch=1&printer=stormtrooper&lock=1&cursor=0&sleep=300"
+User=pi
+Group=pi
+SupplementaryGroups=video render input tty
+WorkingDirectory=/home/pi/dockyard
+Environment=XDG_RUNTIME_DIR=/run/user/1000
+UtmpIdentifier=tty7
+UtmpMode=user
+PAMName=pi
+TTYPath=/dev/tty7
+TTYReset=yes
+TTYVHangup=yes
+TTYVTDisallocate=yes
+ExecStart=/usr/bin/xinit /home/pi/dockyard/deploy/start-kiosk.sh -- :0 vt7 -nocursor -nolisten tcp
 Restart=always
 RestartSec=3
 
 [Install]
-WantedBy=default.target
+WantedBy=multi-user.target

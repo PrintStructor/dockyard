@@ -73,9 +73,19 @@ fi
 PROFILE_DIR="${HOME}/.cache/dockyard-kiosk"
 mkdir -p "$PROFILE_DIR/Default"
 
-# Prevent Chromium 'Restore pages?' crash bubble after power loss
+# Prevent Chromium 'Restore pages?' crash bubble AND Google Translate bubble over E-Stop
 PREFS_FILE="$PROFILE_DIR/Default/Preferences"
-if [[ -f "$PREFS_FILE" ]]; then
+if command -v node >/dev/null 2>&1; then
+  node -e '
+    const fs = require("fs");
+    const p = process.argv[1];
+    let data = {};
+    try { data = JSON.parse(fs.readFileSync(p, "utf8")); } catch {}
+    data.profile = { ...(data.profile || {}), exited_cleanly: true, exit_type: "Normal" };
+    data.translate = { ...(data.translate || {}), enabled: false };
+    fs.writeFileSync(p, JSON.stringify(data));
+  ' "$PREFS_FILE" || true
+elif [[ -f "$PREFS_FILE" ]]; then
   sed -i 's/"exited_cleanly":false/"exited_cleanly":true/g; s/"exit_type":"Crashed"/"exit_type":"Normal"/g' "$PREFS_FILE" || true
 fi
 
@@ -88,7 +98,7 @@ exec "$CHROMIUM_BIN" \
   --disable-pinch \
   --overscroll-history-navigation=0 \
   --disable-session-crashed-bubble \
-  --disable-features=TranslateUI \
+  --disable-features=Translate,TranslateUI,OptimizationHints \
   --no-first-run \
   --fast \
   --fast-start \

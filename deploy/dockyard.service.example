@@ -18,8 +18,12 @@ Environment=HOST=0.0.0.0
 Environment=PORT=4173
 Environment=PRINTER_URL=http://127.0.0.1
 Environment=PRINTER_NAME=STORMTROOPER
+Environment=NODE_OPTIONS=--max-old-space-size=192
 # Set explicit trusted LAN origin(s) matching the browser address bar:
 Environment=ALLOWED_ORIGINS=http://printer.local:4173
+OOMScoreAdjust=300
+MemoryHigh=192M
+MemoryMax=256M
 ExecStart=/usr/bin/node /home/pi/dockyard/server/start.mjs
 Restart=on-failure
 RestartSec=3

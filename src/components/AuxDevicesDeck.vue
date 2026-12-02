@@ -1,5 +1,5 @@
 <script setup>
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 import {
   Flame,
   Thermometer,
@@ -26,7 +26,7 @@ const props = defineProps({
 
 const emit = defineEmits(['command'])
 
-const EXTRUDE_LENGTHS = [5, 10, 25, 50, 100]
+const BASE_EXTRUDE_LENGTHS = [5, 10, 25, 50, 100]
 const EXTRUDE_SPEEDS = [2, 5, 10]
 const extrudeLength = ref(10)
 const extrudeSpeed = ref(5)
@@ -50,6 +50,20 @@ const mountedToolId = computed(() => {
 })
 const mountedTool = computed(() => (mountedToolId.value != null ? props.status?.tools?.[mountedToolId.value] ?? null : null))
 const minExtrudeTemp = computed(() => props.status?.capabilities?.extrusionMin?.[mountedToolId.value ?? 0] ?? 170)
+const maxExtrudeDistance = computed(() => {
+  const id = mountedToolId.value ?? 0
+  return props.status?.capabilities?.toolMaxExtrudeOnlyDistance?.[id] ?? props.status?.capabilities?.maxExtrudeOnlyDistance ?? 50
+})
+const extrudeLengths = computed(() => {
+  const filtered = BASE_EXTRUDE_LENGTHS.filter(len => len <= maxExtrudeDistance.value)
+  return filtered.length ? filtered : [Math.min(5, maxExtrudeDistance.value)]
+})
+
+watch(maxExtrudeDistance, maxDist => {
+  if (extrudeLength.value > maxDist) {
+    extrudeLength.value = extrudeLengths.value[extrudeLengths.value.length - 1]
+  }
+})
 
 const extrudeBlockReason = computed(() => {
   if (!props.online) return 'Keine aktuellen Druckerdaten.'
@@ -58,8 +72,15 @@ const extrudeBlockReason = computed(() => {
   if (props.status?.loadWatchActive) return 'Einlegehilfe ist scharf. Zuerst mit „Fertig“ beenden.'
   if (props.status?.printState === 'printing') return 'Manuelles Extrudieren ist während eines laufenden Drucks gesperrt.'
   if (props.status?.idleState === 'Printing') return 'Der Drucker führt bereits eine Bewegung oder einen Befehl aus.'
-  if (props.status?.isToolchanger && mountedToolId.value == null) {
-    return 'Dieses Werkzeug ist nicht aufgenommen. Zum manuellen Extrudieren zuerst aufnehmen.'
+  if (props.status?.isToolchanger) {
+    if (props.status?.detectionConflict) return 'Mehrere Werkzeuge melden eine Verbindung. Erkennung prüfen.'
+    if (props.status?.toolchangerState && props.status.toolchangerState !== 'ready') {
+      return 'Toolchanger ist nicht bereit. Zuerst initialisieren oder Fehler beheben.'
+    }
+    if (props.status?.detectionMismatch) return 'Werkzeugerkennung stimmt nicht mit dem aktiven Werkzeug überein.'
+    if (mountedToolId.value == null) {
+      return 'Dieses Werkzeug ist nicht aufgenommen. Zum manuellen Extrudieren zuerst aufnehmen.'
+    }
   }
   if (mountedTool.value?.canExtrude !== true) {
     return t('Extruder zu kalt — mindestens {0} °C erforderlich.', [minExtrudeTemp.value])
@@ -224,11 +245,11 @@ function quickLed(neo, kind) {
   <div class="aux-devices-deck">
     <section v-if="showExtrude" class="control-panel aux-extrude-card" :aria-label="t('Extruder & Filament')">
       <div class="single-extrude-head">
-        <h3>
-          <Disc :size="15" />
+        <h2>
+          <Disc :size="17" />
           {{ t('Extruder & Filament') }}
           <small v-if="status?.isToolchanger && mountedToolId != null" class="tuning-tool-tag">T{{ mountedToolId }}</small>
-        </h3>
+        </h2>
         <span
           class="single-heat-pill"
           :class="online && mountedTool?.canExtrude === true ? 'holding' : 'heating'"
@@ -248,7 +269,7 @@ function quickLed(neo, kind) {
       <div class="single-extrude-selectors">
         <div class="segmented single-extrude-chips" role="group" :aria-label="t('Extrusionslänge')">
           <button
-            v-for="len in EXTRUDE_LENGTHS"
+            v-for="len in extrudeLengths"
             :key="len"
             type="button"
             :aria-pressed="extrudeLength === len"

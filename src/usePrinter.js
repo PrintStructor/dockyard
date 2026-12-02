@@ -28,6 +28,7 @@ export function usePrinter({ onConsole, onUpdate, onSettings, onPrompt, onReconn
   let stopped = false
   let liveAt = 0
   let wasOnline = false
+  let switchEpoch = 0
 
   function accept(data) {
     const reconnected = !wasOnline
@@ -46,20 +47,22 @@ export function usePrinter({ onConsole, onUpdate, onSettings, onPrompt, onReconn
 
   async function refresh() {
     if (updating.value || stopped) return
+    const epoch = switchEpoch
     updating.value = true
-    controller = new AbortController()
-    const timeout = setTimeout(() => controller.abort(), 7000)
+    const reqController = new AbortController()
+    controller = reqController
+    const timeout = setTimeout(() => reqController.abort(), 7000)
     const started = Date.now()
     try {
-      const response = await fetch(buildUrl('/api/status'), { signal: controller.signal })
+      const response = await fetch(buildUrl('/api/status'), { signal: reqController.signal })
       const data = await response.json()
       if (!response.ok) throw new Error(data.error)
-      if (!stopped && liveAt < started) accept(data)
+      if (!stopped && epoch === switchEpoch && liveAt < started) accept(data)
     } catch {
-      if (!stopped && liveAt < started) offline()
+      if (!stopped && epoch === switchEpoch && liveAt < started) offline()
     } finally {
       clearTimeout(timeout)
-      updating.value = false
+      if (epoch === switchEpoch) updating.value = false
     }
   }
 
@@ -144,7 +147,10 @@ export function usePrinter({ onConsole, onUpdate, onSettings, onPrompt, onReconn
   })
 
   function resetForPrinterSwitch({ reconnectSse = false } = {}) {
+    switchEpoch += 1
     controller?.abort()
+    controller = null
+    updating.value = false
     wasOnline = false
     liveAt = 0
     status.value = null

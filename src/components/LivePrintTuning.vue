@@ -51,8 +51,13 @@ const hoveredExclude = ref('')
 
 const confirmCancel = ref(false)
 const confirmExclude = ref('')
+const confirmResetZ = ref(false)
+const confirmSaveZ = ref(false)
+const lastSavedZ = ref(null)
 let cancelTimer = null
 let excludeTimer = null
+let resetZTimer = null
+let saveZTimer = null
 
 function resetCancelConfirm() {
   confirmCancel.value = false
@@ -66,9 +71,23 @@ function resetExcludeConfirm() {
   excludeTimer = null
 }
 
+function resetZConfirm() {
+  confirmResetZ.value = false
+  clearTimeout(resetZTimer)
+  resetZTimer = null
+}
+
+function resetSaveZConfirm() {
+  confirmSaveZ.value = false
+  clearTimeout(saveZTimer)
+  saveZTimer = null
+}
+
 onBeforeUnmount(() => {
   resetCancelConfirm()
   resetExcludeConfirm()
+  resetZConfirm()
+  resetSaveZConfirm()
 })
 
 const isPrintActive = computed(() => props.online && ['printing', 'paused'].includes(props.status?.printState))
@@ -360,17 +379,40 @@ async function requestOrRunCancel() {
 
 async function adjustZ(delta) {
   if (zReason.value) return
+  lastSavedZ.value = null
+  resetZConfirm()
+  resetSaveZConfirm()
   await props.send({ action: 'tune_z_offset', delta })
 }
 
 async function resetZ() {
   if (!canResetZ.value) return
+  if (!confirmResetZ.value) {
+    confirmResetZ.value = true
+    clearTimeout(resetZTimer)
+    resetZTimer = setTimeout(resetZConfirm, 5000)
+    return
+  }
+  resetZConfirm()
+  lastSavedZ.value = null
   await props.send({ action: 'tune_z_offset', reset: true })
 }
 
 async function saveZOffset() {
   if (!canSaveZ.value) return
-  await props.send({ action: 'save_z_offset' })
+  if (lastSavedZ.value != null && zOffset.value != null && Math.abs(lastSavedZ.value - zOffset.value) < 1e-5) {
+    return
+  }
+  if (!confirmSaveZ.value) {
+    confirmSaveZ.value = true
+    clearTimeout(saveZTimer)
+    saveZTimer = setTimeout(resetSaveZConfirm, 5000)
+    return
+  }
+  resetSaveZConfirm()
+  const snapshot = zOffset.value
+  const ok = await props.send({ action: 'save_z_offset' })
+  if (ok) lastSavedZ.value = snapshot
 }
 
 async function applySpeed(percent) {
@@ -601,8 +643,9 @@ async function requestOrRunExclude(name) {
           <button
             type="button"
             class="subtle-button tuning-reset-btn"
+            :class="{ confirming: confirmResetZ }"
             :disabled="!canResetZ"
-            :title="t('Live-Z-Offset zurücksetzen')"
+            :title="confirmResetZ ? t('Nochmal klicken zum Zurücksetzen') : t('Live-Z-Offset zurücksetzen')"
             :aria-label="t('Live-Z-Offset zurücksetzen')"
             @click="resetZ"
           >
@@ -612,8 +655,15 @@ async function requestOrRunExclude(name) {
             v-if="status?.capabilities?.zOffsetSaveTarget"
             type="button"
             class="subtle-button tuning-savez-btn"
-            :disabled="!canSaveZ"
-            :title="saveZReason ? t(saveZReason) : t(saveZTargetLabel)"
+            :class="{ confirming: confirmSaveZ }"
+            :disabled="!canSaveZ || (lastSavedZ != null && zOffset != null && Math.abs(lastSavedZ - zOffset) < 1e-5)"
+            :title="
+              confirmSaveZ
+                ? t('Nochmal klicken zum Übernehmen')
+                : saveZReason
+                  ? t(saveZReason)
+                  : t(saveZTargetLabel)
+            "
             :aria-label="t('Z-Offset übernehmen')"
             @click="saveZOffset"
           >

@@ -46,7 +46,7 @@ input::placeholder{color:var(--muted);opacity:1}
 @media(min-width:1051px){
  .controls-layout{grid-template-columns:minmax(330px,1fr) minmax(360px,1fr);gap:12px}.operation-layout{gap:12px 20px}.operation-layout .control-panel{padding:16px}.operation-layout .control-context{font-size:12px;line-height:1.5}.operation-layout h2{font-size:18px}.operation-layout h3{font-size:14px}
  .operation-layout .axis-readings{margin:12px 0;gap:8px}
- .heat-panel{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:10px 12px;align-content:start}.heat-toolbar,.heat-panel .tool-detection-note,.heat-panel .bed-editor,.heat-panel .preset-note{grid-column:1/-1}.heat-toolbar{gap:7px;flex-wrap:nowrap}.heat-toolbar .subtle-button{min-height:32px;padding:6px 8px;font-size:12px}.heat-toolbar h2{white-space:nowrap}.heat-panel .temperature-list{margin:0;grid-column:1;grid-row:2}.temperature-list-label{font-size:10px;padding:0 6px 5px}.temperature-list-label>span:first-child{display:none}.temperature-list-label{justify-content:flex-end}.temperature-row{min-height:27px;padding:3px 5px;gap:4px;font-size:12px}.temperature-reading{font-size:13px}.temperature-reading small{font-size:11px}.temperature-tool-name{gap:3px}.connected-tool-label{font-size:9px;padding:1px 3px}.heat-panel .heater-editor{grid-column:2;grid-row:2;padding:0;align-self:center}.heater-editor>label{display:block;font-size:11px;line-height:1.4}.heater-editor .tool-presets{grid-template-columns:repeat(2,minmax(0,1fr));gap:5px;margin:7px 0}.tool-presets button{flex-direction:row;flex-wrap:wrap;gap:3px;align-items:center;padding:5px 6px;min-height:30px;font-size:12px}.tool-presets button span{font-size:11px}.temperature-entry{gap:6px;margin-top:0}.temperature-entry input{min-height:34px;height:34px;padding:6px 8px;font-size:12px}.temperature-entry button{min-width:56px;min-height:34px;padding:6px 7px;font-size:12px}.heat-panel .bed-editor{margin:0;padding:10px 0 0;display:grid;grid-template-columns:1fr auto;gap:8px 10px}.bed-editor .heat-heading{grid-column:1;margin:0;gap:8px}.bed-editor .heat-heading>span{font-size:15px}.bed-editor .heat-heading small{font-size:11px}.bed-editor .temperature-presets{grid-column:2;grid-row:1;margin:0;gap:4px}.bed-editor .temperature-presets button{min-height:32px;padding:5px 6px;gap:4px;font-size:12px}.bed-editor .temperature-presets button span{font-size:10px}.bed-editor>label{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}.bed-editor .temperature-entry{grid-column:1/-1}.heat-panel .preset-note{margin:0;font-size:10px}.heat-panel:has(.tool-detection-note) .temperature-list,.heat-panel:has(.tool-detection-note) .heater-editor{grid-row:3}
+ .heat-panel{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:10px 12px;align-content:start}.heat-toolbar,.heat-panel .tool-detection-note,.heat-panel .bed-editor,.heat-panel .preset-note{grid-column:1/-1}.heat-toolbar{gap:7px;flex-wrap:wrap}.heat-toolbar .subtle-button{min-height:32px;padding:6px 8px;font-size:12px}.heat-toolbar h2{white-space:nowrap}.heat-panel .temperature-list{margin:0;grid-column:1;grid-row:2}.temperature-list-label{font-size:10px;padding:0 6px 5px}.temperature-list-label>span:first-child{display:none}.temperature-list-label{justify-content:flex-end}.temperature-row{min-height:27px;padding:3px 5px;gap:4px;font-size:12px}.temperature-reading{font-size:13px}.temperature-reading small{font-size:11px}.temperature-tool-name{gap:3px}.connected-tool-label{font-size:9px;padding:1px 3px}.heat-panel .heater-editor{grid-column:2;grid-row:2;padding:0;align-self:center}.heater-editor>label{display:block;font-size:11px;line-height:1.4}.heater-editor .tool-presets{grid-template-columns:repeat(2,minmax(0,1fr));gap:5px;margin:7px 0}.tool-presets button{flex-direction:row;flex-wrap:wrap;gap:3px;align-items:center;padding:5px 6px;min-height:30px;font-size:12px}.tool-presets button span{font-size:11px}.temperature-entry{gap:6px;margin-top:0}.temperature-entry input{min-height:34px;height:34px;padding:6px 8px;font-size:12px}.temperature-entry button{min-width:56px;min-height:34px;padding:6px 7px;font-size:12px}.heat-panel .bed-editor{margin:0;padding:10px 0 0;display:grid;grid-template-columns:1fr auto;gap:8px 10px}.bed-editor .heat-heading{grid-column:1;margin:0;gap:8px}.bed-editor .heat-heading>span{font-size:15px}.bed-editor .heat-heading small{font-size:11px}.bed-editor .temperature-presets{grid-column:2;grid-row:1;margin:0;gap:4px}.bed-editor .temperature-presets button{min-height:32px;padding:5px 6px;gap:4px;font-size:12px}.bed-editor .temperature-presets button span{font-size:10px}.bed-editor>label{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}.bed-editor .temperature-entry{grid-column:1/-1}.heat-panel .preset-note{margin:0;font-size:10px}.heat-panel:has(.tool-detection-note) .temperature-list,.heat-panel:has(.tool-detection-note) .heater-editor{grid-row:3}
  .control-cameras{gap:12px}.control-cameras .camera-title{min-height:42px;padding:5px 12px}.control-cameras .camera-title .icon-button{width:30px;height:30px}.graph-plot{height:160px;margin-top:6px}.graph-heading .graph-caption{font-size:11px}.graph-footer{margin-top:4px}.graph-legend button{font-size:11px;min-height:28px}.graph-options{font-size:11px}
 }
 @media(max-width:1050px){.operation-layout .jog-controls{flex-wrap:wrap}.operation-layout .jog-controls .motion-actions{width:100%}}
@@ -182,8 +182,8 @@ input::placeholder{color:var(--muted);opacity:1}
 .print-job-bar.paused .print-job-open{color:var(--amber)}
 .print-layout{display:grid;grid-template-columns:minmax(0,1fr) 324px;gap:20px;align-items:start}
 .print-scene-column{display:flex;flex-direction:column;gap:12px;min-width:0}
-.print-file-bar{display:flex;align-items:center;gap:10px}
-.print-file-picker{display:flex;align-items:center;gap:10px;flex:1;min-width:0}
+.print-file-bar{display:flex;align-items:center;flex-wrap:wrap;gap:10px}
+.print-file-picker{display:flex;align-items:center;gap:10px;flex:1 1 200px;min-width:0}
 .print-file-icon{color:var(--muted);flex-shrink:0}
 .print-inline-error{font-size:12px;color:var(--amber)}
 .print-scene-viewport{height:470px}
@@ -583,7 +583,7 @@ input::placeholder{color:var(--muted);opacity:1}
 .live-tuning-grid{display:flex;flex-direction:column;gap:12px}
 .live-tuning.compact .live-tuning-grid{display:grid;grid-template-columns:minmax(220px,1fr) minmax(260px,1.25fr);gap:14px}
 .tuning-block{display:flex;flex-direction:column;gap:8px;padding:10px 11px;border:1px solid var(--line);border-radius:8px;background:var(--surface-subtle)}
-.tuning-block-head{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:12px}
+.tuning-block-head{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;font-size:12px}
 .tuning-block-head>span{display:inline-flex;align-items:center;gap:6px;color:var(--muted)}
 .tuning-block-head strong{font-weight:500;font-variant-numeric:tabular-nums;color:var(--text)}
 .tuning-tool-tag{display:inline-flex;padding:1px 5px;border:1px solid var(--line);border-radius:4px;font-size:10px;color:var(--lime)}
@@ -593,6 +593,7 @@ input::placeholder{color:var(--muted);opacity:1}
 .tuning-z-buttons button{flex:1 1 0;justify-content:center;min-height:32px;padding:5px 6px;font-size:12px;font-variant-numeric:tabular-nums}
 .tuning-z-buttons .tuning-reset-btn,.tuning-z-buttons .tuning-savez-btn{flex:0 0 36px;width:36px;padding:0}
 .tuning-z-buttons .tuning-savez-btn:not(:disabled){border-color:var(--accent-line);color:var(--lime)}
+.tuning-z-buttons .tuning-reset-btn.confirming,.tuning-z-buttons .tuning-savez-btn.confirming{border-color:var(--amber-line);background:var(--amber-tint);color:var(--amber)}
 .tuning-reset-btn{padding:0!important}
 
 .tuning-factor-row{display:flex;flex-direction:column;gap:5px}
@@ -1229,14 +1230,14 @@ main:focus{outline:none}
 .print-browser-actions{display:flex;align-items:center;gap:4px;flex-shrink:0}
 .print-delete-confirm{display:inline-flex;align-items:center;gap:4px;padding:5px 8px;font-size:11px;min-height:30px}
 
-.print-spoolman-block{display:flex;flex-direction:column;gap:8px;margin-top:12px}
+.print-spoolman-block{display:flex;flex-direction:column;gap:8px;margin-top:0}
 .print-sanity-alert{display:flex;align-items:flex-start;gap:8px;padding:9px 11px;border-radius:8px;border:1px solid var(--amber-line);background:var(--amber-tint);color:var(--amber);font-size:12px;line-height:1.4}
 .print-sanity-alert>svg{margin-top:2px;flex-shrink:0}
 .print-start-actions{display:flex;align-items:stretch;gap:8px}
 .print-start-actions .print-start-btn{flex:1}
 .print-queue-add-btn{min-width:42px;justify-content:center;padding:0 10px}
 
-.print-queue-section{margin-top:14px;padding-top:14px;border-top:1px solid var(--line);display:flex;flex-direction:column;gap:8px}
+.print-queue-section{margin-top:0;padding-top:14px;border-top:1px solid var(--line);display:flex;flex-direction:column;gap:8px}
 .print-queue-head{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
 .print-queue-head h3{display:inline-flex;align-items:center;gap:6px;font-size:12.5px;font-weight:500;color:var(--text);margin:0}
 .print-queue-controls{display:flex;align-items:center;gap:6px}
@@ -1261,11 +1262,11 @@ main:focus{outline:none}
   .controls-axis-row button,.axis-reading-card .axis-apply-btn{min-height:44px}
   .printer-scene-panel .scene-actions .icon-button,.printer-scene-panel .segmented button{min-height:44px;min-width:44px}
   .scene-presets{display:none}
-  .fan-actions button{min-height:44px}
+  .fan-actions button,.editable-temperature .apply-temperature,.tuning-slider-row .apply-temperature,.header-meta .print-control,.manual-probe-steps button{min-height:44px;min-width:44px}
   .printer-scene-panel .scene-viewport.printer-scene-viewport{height:250px;min-height:220px}
 }
 @media(pointer:coarse){
-  .single-preset-chip,.single-cooldown-btn,.single-prep-bar .subtle-button,.single-actions-grid .subtle-button,.single-extrude-actions .subtle-button,.single-extrude-chips button,.single-meta-pill.sensor-toggle,.spoolman-pill,.spoolman-row,.fan-actions button,.print-bar-btn{min-height:44px}
+  .single-preset-chip,.single-cooldown-btn,.single-prep-bar .subtle-button,.single-actions-grid .subtle-button,.single-extrude-actions .subtle-button,.single-extrude-chips button,.single-meta-pill.sensor-toggle,.spoolman-pill,.spoolman-row,.fan-actions button,.print-bar-btn,.editable-temperature .apply-temperature,.tuning-slider-row .apply-temperature,.manual-probe-steps button{min-height:44px}
 }
 
 /* 7" Pi Touchscreen Kiosk Mode (?display=1 / 1024x600) — placed LAST so zero cascade overrides can shrink touch targets */
@@ -1669,9 +1670,13 @@ input[type=range],input[type=checkbox]{accent-color:var(--accent)}
 .tc-filament-toggle.empty{border-color:var(--amber-line);background:var(--amber-tint);color:var(--amber)}
 .tc-filament-toggle.disabled{color:var(--muted);opacity:.85}
 
-.controls-layout>.aux-devices-deck,.controls-layout>.macro-deck,.controls-layout>.controls-standby-tuning{grid-column:1/-1}
+.controls-layout>.aux-devices-deck,.controls-layout>.macro-deck,.controls-layout>.single-macros-disclosure,.controls-layout>.controls-standby-tuning{grid-column:1/-1}
 .heat-panel>.single-preset-editor{grid-column:1/-1}
 .aux-devices-deck{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;align-items:start}
+.aux-devices-deck>:last-child:nth-child(odd){grid-column:1/-1}
+.aux-extrude-card{display:flex;flex-direction:column;gap:10px}
+.aux-extrude-card .single-extrude-head h2{display:inline-flex;align-items:center;gap:8px;margin:0;font-size:18px;font-weight:500}
+.aux-extrude-card .single-extrude-head h2 svg{color:var(--muted)}
 .aux-heater-list{display:flex;flex-direction:column;gap:14px}
 .aux-heater-item{display:flex;flex-direction:column;gap:8px;padding-top:12px;border-top:1px solid var(--line-subtle)}
 .aux-heater-item:first-child{padding-top:0;border-top:0}
@@ -1714,7 +1719,7 @@ input[type=range],input[type=checkbox]{accent-color:var(--accent)}
 .print-live-temp-pill strong span{color:var(--muted);font-weight:400}
 .print-live-temp-pill.heating{border-color:var(--amber-line);background:var(--amber-tint)}
 .print-live-temp-pill.heating svg{color:var(--amber)}
-.print-preflight-warnings{display:flex;flex-direction:column;gap:6px;margin-top:10px}
+.print-preflight-warnings{display:flex;flex-direction:column;gap:6px;margin-top:0}
 .print-dir-delete-btn{margin-left:auto;color:var(--muted)}
 .print-dir-delete-btn:hover:not(:disabled){border-color:var(--danger-line);color:var(--danger)}
 

@@ -473,9 +473,18 @@ export function createSettingsStore({ filePath = defaultSettingsFilePath, env } 
     return run
   }
 
+  function getActivePrinterRef() {
+    return state.printers.find(p => p.id === state.activePrinterId) ?? state.printers[0]
+  }
+
+  function getPrinterRef(printerId) {
+    const clean = String(printerId ?? '').trim().toLowerCase()
+    if (!clean) return null
+    return state.printers.find(p => p.id === clean) ?? null
+  }
+
   function getActivePrinter() {
-    const found = state.printers.find(p => p.id === state.activePrinterId) ?? state.printers[0]
-    return cloneData(found)
+    return cloneData(getActivePrinterRef())
   }
 
   function getEffectiveAllowedOrigins() {
@@ -511,6 +520,8 @@ export function createSettingsStore({ filePath = defaultSettingsFilePath, env } 
     filePath,
     getSettings: () => cloneData(state),
     getActivePrinter,
+    getActivePrinterRef,
+    getPrinterRef,
     getPublicSettings,
     getEffectiveAllowedOrigins,
     isLanOriginAllowed,

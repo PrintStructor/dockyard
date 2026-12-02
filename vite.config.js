@@ -17,5 +17,15 @@ export default defineConfig({
       configurePreviewServer: attachCockpit,
     },
   ],
-  build: { chunkSizeWarningLimit: 750 },
+  esbuild: {
+    legalComments: 'none',
+  },
+  build: {
+    chunkSizeWarningLimit: 750,
+    rollupOptions: {
+      output: {
+        experimentalMinChunkSize: 4096,
+      },
+    },
+  },
 })

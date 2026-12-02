@@ -1,5 +1,5 @@
 <script setup>
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import {
   FileCode2,
   RefreshCw,
@@ -10,6 +10,8 @@ import {
   AlertTriangle,
   Clock,
   FolderOpen,
+  History,
+  ArrowUp,
 } from '@lucide/vue'
 import { t, locale } from '../i18n.mjs'
 import { printControlReason } from '../print-control-state.mjs'
@@ -26,8 +28,10 @@ const props = defineProps({
 const emit = defineEmits(['started'])
 
 const PAGE_SIZE = 6
+const viewMode = ref('files') // 'files' | 'recent'
 const files = ref([])
 const dirs = ref([])
+const recentJobs = ref([])
 const activeFolder = ref('')
 const loading = ref(false)
 const error = ref('')
@@ -36,19 +40,27 @@ const page = ref(0)
 const selectedFile = ref(null)
 const selectedMeta = ref(null)
 const loadingMeta = ref(false)
+let filesAbort = null
+let metaAbort = null
 
 async function loadFiles(dir = activeFolder.value) {
+  filesAbort?.abort()
+  filesAbort = new AbortController()
   loading.value = true
   error.value = ''
   try {
     const base = dir ? `/api/print/files?dir=${encodeURIComponent(dir)}` : '/api/print/files'
-    const res = await fetch(withPrinterParam(base, props.printerId), { signal: AbortSignal.timeout(8000) })
+    const res = await fetch(withPrinterParam(base, props.printerId), { signal: filesAbort.signal })
     const data = await res.json().catch(() => ({}))
     if (!res.ok) throw new Error(data.error || 'Druckdateien nicht erreichbar.')
     files.value = Array.isArray(data.files) ? data.files : []
-    if (!dir) dirs.value = Array.isArray(data.dirs) ? data.dirs : []
+    dirs.value = Array.isArray(data.dirs) ? data.dirs : []
+    if (Array.isArray(data.recentJobs)) {
+      recentJobs.value = data.recentJobs.filter(j => j.fileExists)
+    }
     page.value = 0
   } catch (err) {
+    if (err?.name === 'AbortError') return
     error.value = err.message || 'Druckdateien nicht erreichbar.'
   } finally {
     loading.value = false
@@ -56,33 +68,69 @@ async function loadFiles(dir = activeFolder.value) {
 }
 
 watch(
-  [() => props.printerId, activeFolder],
-  ([, dir]) => {
+  () => props.printerId,
+  () => {
+    activeFolder.value = ''
+    viewMode.value = 'files'
     selectedFile.value = null
     selectedMeta.value = null
-    loadFiles(dir)
+    loadFiles('')
   },
 )
 
+watch(activeFolder, dir => {
+  selectedFile.value = null
+  selectedMeta.value = null
+  loadFiles(dir)
+})
+
 onMounted(() => loadFiles())
-
-const folders = computed(() => {
-  const set = new Set()
-  for (const d of dirs.value) if (d?.path) set.add(d.path)
-  for (const f of files.value) if (f?.dir) set.add(f.dir)
-  return [...set].sort((a, b) => a.localeCompare(b))
+onBeforeUnmount(() => {
+  filesAbort?.abort()
+  metaAbort?.abort()
 })
 
-const filteredFiles = computed(() => {
-  if (!activeFolder.value) return files.value
-  return files.value.filter(f => f.dir === activeFolder.value)
+// Immediate folders + files in activeFolder so folders #5+ are 100% reachable AND thumbnails load inside subfolders!
+const currentItems = computed(() => {
+  if (viewMode.value === 'recent') {
+    const byPath = new Map(files.value.map(f => [f.path, f]))
+    return recentJobs.value.map(job => {
+      const f = byPath.get(job.filename)
+      return {
+        kind: 'file',
+        path: job.filename,
+        name: job.name || job.filename.split('/').pop(),
+        thumbnail: f?.thumbnail ?? null,
+        estimatedTime: f?.estimatedTime ?? job.printDuration ?? null,
+        filamentWeight: f?.filamentWeight ?? null,
+        size: f?.size ?? null,
+        jobStatus: job.status ?? null,
+      }
+    })
+  }
+  const folderEntries = dirs.value.map(d => ({
+    kind: 'dir',
+    path: d.path,
+    name: d.name,
+  }))
+  const fileEntries = files.value
+    .filter(f => (f.dir || '') === activeFolder.value)
+    .map(f => ({ kind: 'file', ...f }))
+  return [...folderEntries, ...fileEntries]
 })
 
-const totalPages = computed(() => Math.max(1, Math.ceil(filteredFiles.value.length / PAGE_SIZE)))
-const pageFiles = computed(() => {
+const totalPages = computed(() => Math.max(1, Math.ceil(currentItems.value.length / PAGE_SIZE)))
+const pageItems = computed(() => {
   const start = page.value * PAGE_SIZE
-  return filteredFiles.value.slice(start, start + PAGE_SIZE)
+  return currentItems.value.slice(start, start + PAGE_SIZE)
 })
+
+function goUpFolder() {
+  if (!activeFolder.value) return
+  const parts = activeFolder.value.split('/')
+  parts.pop()
+  activeFolder.value = parts.join('/')
+}
 
 function thumbUrl(relPath) {
   if (!relPath) return ''
@@ -104,19 +152,32 @@ function formatWeight(g) {
 }
 
 async function openConfirm(file) {
+  metaAbort?.abort()
+  metaAbort = new AbortController()
+  const targetPath = file.path
   selectedFile.value = file
   selectedMeta.value = null
   loadingMeta.value = true
   try {
-    const url = withPrinterParam(`/api/print/metadata?filename=${encodeURIComponent(file.path)}`, props.printerId)
-    const res = await fetch(url, { signal: AbortSignal.timeout(6000) })
-    if (res.ok) selectedMeta.value = await res.json().catch(() => null)
+    const url = withPrinterParam(`/api/print/metadata?filename=${encodeURIComponent(targetPath)}`, props.printerId)
+    const res = await fetch(url, { signal: metaAbort.signal })
+    if (res.ok && selectedFile.value?.path === targetPath) {
+      selectedMeta.value = await res.json().catch(() => null)
+    }
   } catch {
     // Metadata optional
   } finally {
-    loadingMeta.value = false
+    if (selectedFile.value?.path === targetPath) loadingMeta.value = false
   }
 }
+
+function closeConfirm() {
+  metaAbort?.abort()
+  selectedFile.value = null
+  selectedMeta.value = null
+}
+
+const usedTools = computed(() => (selectedMeta.value?.tools ?? []).filter(item => item.used))
 
 const startReason = computed(() => {
   if (!selectedFile.value) return 'Keine Druckdatei ausgewählt.'
@@ -133,8 +194,7 @@ const preflightWarnings = computed(() => {
     if (props.status.detectionMismatch) {
       warnings.push(t('Werkzeugerkennung stimmt nicht überein — vor Druckstart prüfen.'))
     }
-    const used = (selectedMeta.value?.tools ?? []).filter(item => item.used)
-    for (const u of used) {
+    for (const u of usedTools.value) {
       const liveTool = props.status.tools?.[u.id]
       if (liveTool?.filamentEnabled === true && liveTool?.filamentDetected === false) {
         warnings.push(t('Kein Filament an T{0} erkannt (für diesen Druck benötigt).', [u.id]))
@@ -157,7 +217,7 @@ async function startSelectedPrint() {
   const filename = selectedFile.value.path
   const ok = await props.send({ action: 'print_start', filename })
   if (ok) {
-    selectedFile.value = null
+    closeConfirm()
     emit('started')
   }
 }
@@ -170,20 +230,27 @@ async function startSelectedPrint() {
         <button
           type="button"
           class="touch-chip"
-          :aria-pressed="activeFolder === ''"
-          @click="activeFolder = ''"
+          :aria-pressed="viewMode === 'files' && activeFolder === ''"
+          @click="() => { viewMode = 'files'; activeFolder = '' }"
         >
-          <FolderOpen :size="14" />{{ t('Alle') }} ({{ files.length }})
+          <FolderOpen :size="14" />{{ t('Dateien') }}
         </button>
         <button
-          v-for="dir in folders.slice(0, 4)"
-          :key="dir"
+          v-if="recentJobs.length"
           type="button"
           class="touch-chip"
-          :aria-pressed="activeFolder === dir"
-          @click="activeFolder = dir"
+          :aria-pressed="viewMode === 'recent'"
+          @click="() => { viewMode = 'recent'; page = 0 }"
         >
-          {{ dir }}
+          <History :size="14" />{{ t('Zuletzt') }} ({{ recentJobs.length }})
+        </button>
+        <button
+          v-if="viewMode === 'files' && activeFolder"
+          type="button"
+          class="touch-chip touch-folder-crumb"
+          @click="goUpFolder"
+        >
+          <ArrowUp :size="14" />{{ activeFolder.split('/').pop() }}
         </button>
       </div>
 
@@ -224,32 +291,35 @@ async function startSelectedPrint() {
       <p>{{ t(error) }}</p>
     </div>
 
-    <div v-else-if="!pageFiles.length && !loading" class="touch-empty-state">
+    <div v-else-if="!pageItems.length && !loading" class="touch-empty-state">
       <FileCode2 :size="28" />
       <p>{{ t('Keine G-Code-Dateien gefunden.') }}</p>
     </div>
 
     <div v-else class="touch-file-grid">
       <button
-        v-for="file in pageFiles"
-        :key="file.path"
+        v-for="item in pageItems"
+        :key="`${item.kind}:${item.path}`"
         type="button"
         class="touch-file-card"
-        @click="openConfirm(file)"
+        :class="{ folder: item.kind === 'dir' }"
+        @click="item.kind === 'dir' ? (activeFolder = item.path) : openConfirm(item)"
       >
         <div class="touch-file-thumb">
-          <img v-if="file.thumbnail" :src="thumbUrl(file.thumbnail)" :alt="file.name" loading="lazy" />
+          <FolderOpen v-if="item.kind === 'dir'" :size="30" />
+          <img v-else-if="item.thumbnail" :src="thumbUrl(item.thumbnail)" :alt="item.name" loading="lazy" />
           <FileCode2 v-else :size="26" />
         </div>
         <div class="touch-file-meta">
-          <strong :title="file.name">{{ file.name }}</strong>
-          <span>
-            <template v-if="file.estimatedTime != null">
-              <Clock :size="11" />{{ formatDuration(file.estimatedTime) }}
+          <strong :title="item.name">{{ item.name }}</strong>
+          <span v-if="item.kind === 'dir'">{{ t('Ordner öffnen') }}</span>
+          <span v-else>
+            <template v-if="item.estimatedTime != null">
+              <Clock :size="11" />{{ formatDuration(item.estimatedTime) }}
             </template>
-            <template v-if="file.filamentWeight != null"> · {{ formatWeight(file.filamentWeight) }}</template>
-            <template v-if="file.estimatedTime == null && file.filamentWeight == null && file.size != null">
-              {{ Math.max(1, Math.round(file.size / 1024)) }} KB
+            <template v-if="item.filamentWeight != null"> · {{ formatWeight(item.filamentWeight) }}</template>
+            <template v-if="item.estimatedTime == null && item.filamentWeight == null && item.size != null">
+              {{ Math.max(1, Math.round(item.size / 1024)) }} KB
             </template>
           </span>
         </div>
@@ -263,12 +333,12 @@ async function startSelectedPrint() {
       role="dialog"
       aria-modal="true"
       :aria-label="t('Druck starten')"
-      @click.self="selectedFile = null"
+      @click.self="closeConfirm"
     >
       <div class="touch-sheet touch-print-confirm-sheet">
         <div class="touch-sheet-head">
           <h2>{{ selectedMeta?.name || selectedFile.name }}</h2>
-          <button type="button" class="touch-btn touch-btn-ghost touch-btn-icon" :aria-label="t('Schließen')" @click="selectedFile = null">
+          <button type="button" class="touch-btn touch-btn-ghost touch-btn-icon" :aria-label="t('Schließen')" @click="closeConfirm">
             <X :size="20" />
           </button>
         </div>
@@ -302,6 +372,20 @@ async function startSelectedPrint() {
               </span>
             </div>
 
+            <div v-if="usedTools.length" class="touch-confirm-tools">
+              <span v-for="u in usedTools" :key="u.id" class="touch-pill muted">
+                <span
+                  v-if="u.color"
+                  class="touch-color-dot"
+                  :style="{ background: u.color }"
+                  aria-hidden="true"
+                />
+                <strong>T{{ u.id }}</strong>
+                <template v-if="u.type"> {{ u.type }}</template>
+                <template v-if="u.weight != null"> · {{ formatWeight(u.weight) }}</template>
+              </span>
+            </div>
+
             <div v-for="(warn, idx) in preflightWarnings" :key="idx" class="touch-preflight-warn" role="alert">
               <AlertTriangle :size="15" />
               <span>{{ warn }}</span>
@@ -311,7 +395,7 @@ async function startSelectedPrint() {
         </div>
 
         <div class="touch-confirm-actions">
-          <button type="button" class="touch-btn touch-btn-lg touch-btn-ghost" @click="selectedFile = null">
+          <button type="button" class="touch-btn touch-btn-lg touch-btn-ghost" @click="closeConfirm">
             <X :size="18" />{{ t('Abbrechen') }}
           </button>
           <button

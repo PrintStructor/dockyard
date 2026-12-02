@@ -25,6 +25,7 @@ const SINGLE_TOOL_LED_PRIORITY = [
 ]
 
 const PROMPT_BUTTON_STYLES = new Set(['primary', 'secondary', 'info', 'warning', 'error'])
+const MAX_PROMPT_ITEMS = 64
 
 export function createPromptParser() {
   let draft = null
@@ -74,12 +75,16 @@ export function createPromptParser() {
       if (!draft) return null
 
       if (cmd === 'text') {
-        if (arg) draft.items.push({ kind: 'text', text: arg })
+        if (arg && draft.items.length < MAX_PROMPT_ITEMS) draft.items.push({ kind: 'text', text: arg })
         return null
       }
       if (cmd === 'button_group_start') {
-        currentGroup = { kind: 'group', buttons: [] }
-        draft.items.push(currentGroup)
+        if (draft.items.length < MAX_PROMPT_ITEMS) {
+          currentGroup = { kind: 'group', buttons: [] }
+          draft.items.push(currentGroup)
+        } else {
+          currentGroup = null
+        }
         return null
       }
       if (cmd === 'button_group_end') {
@@ -89,21 +94,26 @@ export function createPromptParser() {
       if (cmd === 'button') {
         const btn = parseButtonSpec(arg)
         if (!btn) return null
-        if (currentGroup) currentGroup.buttons.push(btn)
-        else draft.items.push({ kind: 'button', ...btn })
+        if (currentGroup) {
+          if (currentGroup.buttons.length < MAX_PROMPT_ITEMS) currentGroup.buttons.push(btn)
+        } else if (draft.items.length < MAX_PROMPT_ITEMS) {
+          draft.items.push({ kind: 'button', ...btn })
+        }
         return null
       }
       if (cmd === 'footer_button') {
         const btn = parseButtonSpec(arg)
-        if (btn) draft.footerButtons.push(btn)
+        if (btn && draft.footerButtons.length < MAX_PROMPT_ITEMS) draft.footerButtons.push(btn)
         return null
       }
       if (cmd === 'show') {
         active = {
           open: true,
           title: draft.title,
-          items: draft.items,
-          footerButtons: draft.footerButtons,
+          items: draft.items.map(item =>
+            item.kind === 'group' ? { kind: 'group', buttons: item.buttons.map(b => ({ ...b })) } : { ...item },
+          ),
+          footerButtons: draft.footerButtons.map(b => ({ ...b })),
         }
         return active
       }
@@ -175,7 +185,6 @@ export function createLiveFeed({
   let polledLedObjects = []
   let ready = false
   let lastMessage = 0
-  let lastEmitAt = 0
   let lastLedChangeAt = 0
   let ledPending = 0
   let keepalivePending = 0
@@ -197,25 +206,33 @@ export function createLiveFeed({
 
   const dropClient = res => {
     const meta = clients.get(res)
-    if (meta?.trailingTimer) clearTimeout(meta.trailingTimer)
+    if (meta?.trailingTimer) {
+      clearTimeout(meta.trailingTimer)
+      meta.trailingTimer = null
+    }
     clients.delete(res)
   }
 
-  const writeToClient = (res, message) => {
+  const writeToClient = (res, message, now = Date.now()) => {
     if (res.destroyed || res.writableLength > 128000) {
       res.destroy()
       dropClient(res)
+      if (!clients.size) close()
       return false
     }
     res.write(message)
+    const meta = clients.get(res)
+    if (meta) meta.lastEmitAt = now
     return true
   }
 
-  const emit = (event, value) => {
+  const emit = (event, value, { skipLite = false } = {}) => {
+    if (!clients.size) return
     const message = `event: ${event}\ndata: ${JSON.stringify(value)}\n\n`
-    lastEmitAt = Date.now()
-    for (const res of [...clients.keys()]) {
-      writeToClient(res, message)
+    const now = Date.now()
+    for (const [res, meta] of [...clients.entries()]) {
+      if (skipLite && meta.lite) continue
+      writeToClient(res, message, now)
     }
   }
 
@@ -229,8 +246,7 @@ export function createLiveFeed({
     }
     for (const [res, meta] of [...clients.entries()]) {
       if (!meta.lite) {
-        lastEmitAt = now
-        writeToClient(res, getMessage())
+        writeToClient(res, getMessage(), now)
         continue
       }
       if (ledOnly && !force) continue
@@ -241,15 +257,14 @@ export function createLiveFeed({
           meta.trailingTimer = null
         }
         meta.lastStatusAt = now
-        lastEmitAt = now
-        writeToClient(res, getMessage())
+        writeToClient(res, getMessage(), now)
       } else if (!meta.trailingTimer) {
         meta.trailingTimer = setTimeout(() => {
           meta.trailingTimer = null
           if (!ready || !clients.has(res)) return
-          meta.lastStatusAt = Date.now()
-          lastEmitAt = meta.lastStatusAt
-          writeToClient(res, `event: status\ndata: ${JSON.stringify(snapshot(raw))}\n\n`)
+          const flushAt = Date.now()
+          meta.lastStatusAt = flushAt
+          writeToClient(res, `event: status\ndata: ${JSON.stringify(snapshot(raw))}\n\n`, flushAt)
         }, Math.max(20, liteThrottleMs - elapsed))
       }
     }
@@ -292,9 +307,15 @@ export function createLiveFeed({
         socket.close()
         return
       }
-      // Keep SSE clients alive without pushing redundant full status snapshots during idle.
-      if (ready && clients.size && now - lastEmitAt >= pingIntervalMs) {
-        emit('ping', {})
+      // Keep each SSE client alive independently so ?lite=1 clients never starve when desktop clients receive ledOnly frames.
+      if (ready && clients.size) {
+        let pingMsg = null
+        for (const [res, meta] of [...clients.entries()]) {
+          if (now - meta.lastEmitAt >= pingIntervalMs) {
+            if (pingMsg === null) pingMsg = 'event: ping\ndata: {}\n\n'
+            writeToClient(res, pingMsg, now)
+          }
+        }
       }
       // This installed led_effect mutates color_data in place: subscriptions don't
       // publish its animation frames. Poll adaptively up to ~12 Hz while LEDs animate,
@@ -317,11 +338,12 @@ export function createLiveFeed({
 
   function connect() {
     if (!clients.size || ws) return
+    clearTimeout(retry)
+    retry = null
     raw = {}
     polledLedObjects = []
     ready = false
     lastMessage = Date.now()
-    lastEmitAt = 0
     lastLedChangeAt = 0
     ledPending = 0
     keepalivePending = 0
@@ -363,7 +385,7 @@ export function createLiveFeed({
             })
           }
           ready = true
-          emitStatus()
+          emitStatus({ force: true })
           if (polledLedObjects.length === 0) {
             scheduleTick(socket)
           }
@@ -394,25 +416,31 @@ export function createLiveFeed({
               if (promptUpdate && clients.size) emit('prompt', promptUpdate)
             }
             if (clients.size) {
-              emit('console', { time: Date.now() / 1000, type: 'response', message })
+              emit('console', { time: Date.now() / 1000, type: 'response', message }, { skipLite: true })
             }
           }
         } else if (data.method === 'notify_update_response') {
           const info = data.params?.[0]
           if (info && clients.size) {
-            emit('update', {
-              application: info.application ?? null,
-              message: typeof info.message === 'string' ? info.message : '',
-              complete: Boolean(info.complete),
-              time: Date.now() / 1000,
-            })
+            emit(
+              'update',
+              {
+                application: info.application ?? null,
+                message: typeof info.message === 'string' ? info.message : '',
+                complete: Boolean(info.complete),
+                time: Date.now() / 1000,
+              },
+              { skipLite: true },
+            )
           }
         } else if (data.method === 'notify_update_refreshed') {
-          if (clients.size) emit('update', { refreshed: true, time: Date.now() / 1000 })
+          if (clients.size) emit('update', { refreshed: true, time: Date.now() / 1000 }, { skipLite: true })
         } else if (
           ['notify_klippy_disconnected', 'notify_klippy_shutdown', 'notify_klippy_ready'].includes(data.method)
         ) {
           ready = false
+          const clearedPrompt = promptParser.reset()
+          if (clearedPrompt && clients.size) emit('prompt', clearedPrompt)
           emit('offline', {})
           socket.close()
         }
@@ -429,6 +457,8 @@ export function createLiveFeed({
       ready = false
       clearTimeout(tick)
       tick = null
+      const clearedPrompt = promptParser.reset()
+      if (clearedPrompt && clients.size) emit('prompt', clearedPrompt)
       emit('offline', {})
       if (clients.size) retry = setTimeout(connect, 2500)
     }
@@ -451,8 +481,29 @@ export function createLiveFeed({
     if (clearedPrompt && clients.size) emit('prompt', clearedPrompt)
   }
 
+  const attachClient = (res, meta) => {
+    if (res.destroyed) return
+    const now = Date.now()
+    meta.lastEmitAt = now
+    meta.lastStatusAt = 0
+    meta.detachOwner = () => {
+      dropClient(res)
+      if (!clients.size) close()
+    }
+    clients.set(res, meta)
+    if (ready) {
+      meta.lastStatusAt = now
+      writeToClient(res, `event: status\ndata: ${JSON.stringify(snapshot(raw))}\n\n`, now)
+    }
+    const activePrompt = promptParser.getActive()
+    if (activePrompt?.open) {
+      writeToClient(res, `event: prompt\ndata: ${JSON.stringify(activePrompt)}\n\n`, now)
+    }
+    connect()
+  }
+
   return {
-    handle(req, res) {
+    handle(req, res, { unpinned = false } = {}) {
       let lite = false
       try {
         if (req?.url) {
@@ -466,19 +517,30 @@ export function createLiveFeed({
       res.setHeader('X-Accel-Buffering', 'no')
       res.flushHeaders()
       res.write('retry: 2500\n\n')
-      const meta = { lite, lastStatusAt: 0, trailingTimer: null }
-      clients.set(res, meta)
-      if (ready) {
-        meta.lastStatusAt = Date.now()
-        res.write(`event: status\ndata: ${JSON.stringify(snapshot(raw))}\n\n`)
-      }
-      const activePrompt = promptParser.getActive()
-      if (activePrompt?.open) res.write(`event: prompt\ndata: ${JSON.stringify(activePrompt)}\n\n`)
-      connect()
+      const meta = { lite, unpinned: Boolean(unpinned), lastStatusAt: 0, lastEmitAt: Date.now(), trailingTimer: null, detachOwner: null }
+      attachClient(res, meta)
       res.on('close', () => {
-        dropClient(res)
-        if (!clients.size) close()
+        meta.detachOwner?.()
       })
+    },
+    attachClient,
+    detachUnpinnedClients() {
+      const moved = []
+      for (const [res, meta] of [...clients.entries()]) {
+        if (!meta.unpinned) continue
+        if (meta.trailingTimer) {
+          clearTimeout(meta.trailingTimer)
+          meta.trailingTimer = null
+        }
+        clients.delete(res)
+        meta.detachOwner = null
+        moved.push([res, meta])
+      }
+      if (!clients.size) close()
+      return moved
+    },
+    hasClients() {
+      return clients.size > 0
     },
     getActivePrompt() {
       return promptParser.getActive()
@@ -491,13 +553,23 @@ export function createLiveFeed({
       emitStatus({ force: true })
     },
     emitConsole(entry) {
-      if (clients.size && entry?.message) emit('console', entry)
+      if (clients.size && entry?.message) emit('console', entry, { skipLite: true })
     },
     emitUpdate(payload) {
-      if (clients.size && payload) emit('update', payload)
+      if (clients.size && payload) emit('update', payload, { skipLite: true })
     },
     emitSettings(payload) {
       if (clients.size && payload) emit('settings', payload)
+    },
+    emitOfflineTo(list) {
+      const now = Date.now()
+      for (const [res] of list) {
+        if (!res.destroyed) {
+          res.write('event: offline\ndata: {}\n\n')
+          const meta = clients.get(res)
+          if (meta) meta.lastEmitAt = now
+        }
+      }
     },
     reconnect() {
       close()

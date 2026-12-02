@@ -1,5 +1,6 @@
 import { ControlError } from './control.mjs'
-import { normalizeStatus, detectToolCount } from './status.mjs'
+import { normalizeStatus, detectToolCount, canHomeBeforeInitialization } from './status.mjs'
+import { isVirtualZEndstopPin } from './print-controls.mjs'
 
 const CALIBRATION_TIMEOUT_MS = 2_700_000
 
@@ -64,7 +65,7 @@ export function calibrationCapabilities(config = {}) {
   const hasProbe = hasTraditionalProbe || hasBeacon
   const stepperZCfg = config.stepper_z ?? config.STEPPER_Z ?? null
   const endstopPin = String(stepperZCfg?.endstop_pin ?? '').toLowerCase()
-  const isVirtualZEndstop = endstopPin.includes('probe:z_virtual_endstop') || endstopPin.includes('beacon')
+  const isVirtualZEndstop = isVirtualZEndstopPin(endstopPin)
   return {
     nudgeRing: has('NUDGE_CALIBRATE_RING_XY'),
     nudgeAll: has('NUDGE_CALIBRATE_ALL_TOOLS_XY'),
@@ -103,6 +104,32 @@ function assertHomedXyz(raw) {
   const homed = raw?.toolhead?.homed_axes ?? ''
   if (![...'xyz'].every(axis => homed.includes(axis))) {
     throw new ControlError('Zuerst alle Achsen homen.', 409)
+  }
+}
+
+function assertCalibrationToolchangerSafe(raw, { requireMounted = true, allowPreInit = false } = {}) {
+  if (raw?.['gcode_macro LOAD_WATCH']?.active === 1) {
+    throw new ControlError('Einlegehilfe ist scharf. Zuerst mit Fertig beenden.', 409)
+  }
+  const tc = raw?.toolchanger
+  if (!tc) return
+  if (tc.status === 'error') {
+    throw new ControlError('Toolchanger ist im Fehlerzustand. Zuerst initialisieren oder Fehler beheben.', 409)
+  }
+  const tcCount = detectToolCount(raw)
+  const detectedCount = Array.from({ length: tcCount }, (_, id) => raw[`tool T${id}`]?.detect_state === 1).filter(Boolean).length
+  if (detectedCount > 1) {
+    throw new ControlError('Mehrere Werkzeuge melden eine Verbindung. Erkennung prüfen.', 409)
+  }
+  if (tc.has_detection && tc.tool_number !== tc.detected_tool_number && !(allowPreInit && canHomeBeforeInitialization(raw))) {
+    throw new ControlError('Werkzeugerkennung stimmt nicht mit dem aktiven Werkzeug überein.', 409)
+  }
+  const explicitNoTool =
+    tc.tool_number === -1 ||
+    tc.tool_number === null ||
+    (tc.has_detection === true && !(Number.isInteger(tc.tool_number) && tc.tool_number >= 0))
+  if (requireMounted && explicitNoTool) {
+    throw new ControlError('Kein Werkzeug aufgenommen. Für diese Kalibrierung muss ein Werkzeug aktiv sein.', 409)
   }
 }
 
@@ -190,6 +217,22 @@ export function calibrationCommand(input, raw, caps) {
     throw new ControlError('Drucker führt gerade einen Befehl aus.', 409)
   }
 
+  const nonMotionCalActions = new Set([
+    'mesh_profile_load',
+    'mesh_profile_save',
+    'mesh_profile_remove',
+    'mesh_clear',
+    'calibrate_reset_z_adjust',
+    'calibrate_nudge_restore',
+  ])
+  if (!nonMotionCalActions.has(action)) {
+    const isPid = action === 'calibrate_pid'
+    const allowPreInit = action === 'calibrate_nudge_ring' || action === 'calibrate_nudge_all'
+    assertCalibrationToolchangerSafe(raw, { requireMounted: !isPid && !allowPreInit, allowPreInit })
+  } else if (raw?.['gcode_macro LOAD_WATCH']?.active === 1) {
+    throw new ControlError('Einlegehilfe ist scharf. Zuerst mit Fertig beenden.', 409)
+  }
+
   const requireCap = (flag, name) => {
     if (!caps?.[flag]) throw new ControlError(`Kalibriermakro ${name} ist nicht konfiguriert.`, 409)
   }
@@ -260,6 +303,7 @@ export function calibrationCommand(input, raw, caps) {
 
     case 'calibrate_nozzle_expansion': {
       requireCap('nozzleExpansion', 'BEACON_CALIBRATE_NOZZLE_TEMP_OFFSET')
+      assertHomedXyz(raw)
       const maxTool = Math.max(0, Math.min(7, (caps?.toolCount ?? detectToolCount(raw)) - 1))
       const tool = assertToolIndex(input.tool, maxTool)
       return {
@@ -294,6 +338,7 @@ export function calibrationCommand(input, raw, caps) {
 
     case 'calibrate_gantry_twist':
       requireCap('gantryTwist', 'BEACON_MEASURE_GANTRY_TWIST')
+      assertHomedXyz(raw)
       return {
         endpoint: '/printer/gcode/script',
         body: { script: 'BEACON_MEASURE_GANTRY_TWIST' },
@@ -304,6 +349,7 @@ export function calibrationCommand(input, raw, caps) {
 
     case 'calibrate_beacon_poke':
       requireCap('beaconPoke', 'BEACON_POKE_TEST')
+      assertHomedXyz(raw)
       return {
         endpoint: '/printer/gcode/script',
         body: { script: 'BEACON_POKE_TEST' },

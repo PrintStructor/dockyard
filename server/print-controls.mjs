@@ -40,11 +40,23 @@ export const printControlActionKeys = {
   pause_at_layer: ['action', 'enable', 'layer'],
 }
 
+export function isVirtualZEndstopPin(pin) {
+  const lower = String(pin ?? '').toLowerCase()
+  return (
+    lower.includes('probe:z_virtual_endstop') ||
+    lower.includes('beacon') ||
+    lower.includes('cartographer:z_virtual_endstop') ||
+    lower.includes('scanner:z_virtual_endstop') ||
+    lower.includes('eddy:z_virtual_endstop') ||
+    /tmc[a-z0-9_]*stepper_z[a-z0-9_]*:virtual_endstop/.test(lower)
+  )
+}
+
 export function printControlCapabilities(config, raw) {
   const has = name => !!config[`gcode_macro ${name.toLowerCase()}`]
   const isToolchanger = Boolean(raw?.toolchanger || config.toolchanger)
   const endstopPin = String(config.stepper_z?.endstop_pin ?? '').toLowerCase()
-  const isVirtualZEndstop = endstopPin.includes('probe:z_virtual_endstop') || endstopPin.includes('beacon')
+  const isVirtualZEndstop = isVirtualZEndstopPin(endstopPin)
   const hasExplicitPhysicalZEndstop = Boolean(config.stepper_z && endstopPin && !isVirtualZEndstop)
   const hasBeacon = Boolean(config.beacon)
   const hasTraditionalProbe = Boolean(

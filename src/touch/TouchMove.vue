@@ -13,6 +13,9 @@ import {
   Sparkles,
   Droplets,
   Move,
+  Flame,
+  Layers,
+  Grid,
 } from '@lucide/vue'
 import { t, locale } from '../i18n.mjs'
 import { quickHomeAxisReason, quickJogReason } from '../aux-action-state.mjs'
@@ -26,7 +29,7 @@ const props = defineProps({
   initialMode: { type: String, default: 'axes' },
 })
 
-const emit = defineEmits(['open-numpad'])
+const emit = defineEmits(['open-numpad', 'mode-change'])
 
 const mode = ref(props.initialMode === 'extrude' ? 'extrude' : 'axes')
 watch(
@@ -35,6 +38,11 @@ watch(
     if (next === 'extrude' || next === 'axes') mode.value = next
   },
 )
+
+function setMode(next) {
+  mode.value = next
+  emit('mode-change', next)
+}
 
 const bedSmall = computed(() => {
   const w = props.status?.bedSize?.width
@@ -46,30 +54,36 @@ const zSteps = [0.1, 1, 10]
 const xyStep = ref(10)
 const zStep = ref(1)
 
-const EXTRUDE_LENGTHS = [5, 10, 25, 50, 100]
+const BASE_EXTRUDE_LENGTHS = [5, 10, 25, 50, 100]
 const EXTRUDE_SPEEDS = [2, 5, 10]
 const extrudeLength = ref(10)
 const extrudeSpeed = ref(5)
 
-const confirmMotors = ref(false)
-let motorsTimer = null
+const confirmKey = ref('')
+let confirmTimer = null
 
-function resetMotorsConfirm() {
-  confirmMotors.value = false
-  clearTimeout(motorsTimer)
-  motorsTimer = null
+function resetConfirm() {
+  confirmKey.value = ''
+  clearTimeout(confirmTimer)
+  confirmTimer = null
 }
 
-onBeforeUnmount(() => resetMotorsConfirm())
+function armConfirm(key) {
+  confirmKey.value = key
+  clearTimeout(confirmTimer)
+  confirmTimer = setTimeout(resetConfirm, 5000)
+}
+
+onBeforeUnmount(() => resetConfirm())
 
 const busy = computed(() => props.pending || Boolean(props.status?.control?.job))
 const enabled = computed(() => props.online && props.status?.klipperState === 'ready' && !busy.value)
 const moving = computed(
   () => ['printing', 'paused'].includes(props.status?.printState) || props.status?.idleState === 'Printing' || props.status?.loadWatchActive,
 )
-const motion = computed(() => enabled.value && !moving.value && !props.status?.detectionMismatch)
+const motion = computed(() => enabled.value && !moving.value && !props.status?.detectionMismatch && props.status?.toolchangerState !== 'error')
 const homing = computed(
-  () => enabled.value && !moving.value && (!props.status?.detectionMismatch || props.status?.homingCanInitialize),
+  () => enabled.value && !moving.value && (!props.status?.detectionMismatch || props.status?.homingCanInitialize) && props.status?.toolchangerState !== 'error',
 )
 
 const homed = axis => props.status?.homedAxes?.includes(axis) === true
@@ -93,19 +107,31 @@ function home(axis) {
     if (homing.value) props.send({ action: 'home', axis: 'all' })
     return
   }
+  if (axis === 'xy') {
+    if (!axisHomeReason('x') && !axisHomeReason('y')) props.send({ action: 'home', axis: 'xy' })
+    return
+  }
   if (!axisHomeReason(axis)) props.send({ action: 'home', axis })
 }
 
 function handleMotorsOff() {
   if (!motion.value) return
-  if (levelingApplied.value && !confirmMotors.value) {
-    confirmMotors.value = true
-    clearTimeout(motorsTimer)
-    motorsTimer = setTimeout(resetMotorsConfirm, 5000)
+  if ((levelingApplied.value || props.status?.capabilities?.qgl) && confirmKey.value !== 'motors') {
+    armConfirm('motors')
     return
   }
-  resetMotorsConfirm()
+  resetConfirm()
   props.send({ action: 'motors_off' })
+}
+
+function handleMeshCalibrate() {
+  if (!motion.value || !allHomed.value) return
+  if (confirmKey.value !== 'mesh') {
+    armConfirm('mesh')
+    return
+  }
+  resetConfirm()
+  props.send({ action: 'mesh' })
 }
 
 function axisPos(axis, idx) {
@@ -119,17 +145,29 @@ function editAxis(axis, idx) {
   const min = props.status?.axisMinimum?.[idx]
   const max = props.status?.axisMaximum?.[idx]
   if (!Number.isFinite(min) || !Number.isFinite(max)) return
+  const safeMin = Math.ceil(min)
+  const safeMax = Math.floor(max)
+  const mid = Math.round((safeMin + safeMax) / 2)
+  // Never offer 1-tap Z=0 / Y=0 presets that could crash into PEI bed or front toolchanger docks.
+  const presets =
+    axis === 'z'
+      ? [10, 50, 100, 200]
+          .filter(v => v >= safeMin && v <= safeMax)
+          .map(v => ({ label: `${v} mm`, value: v }))
+      : [
+          ...(safeMin + 40 < mid ? [{ label: `${Math.max(20, safeMin + 40)}`, value: Math.max(20, safeMin + 40) }] : []),
+          { label: `${mid}`, value: mid },
+          ...(safeMax - 20 > mid ? [{ label: `${safeMax - 20}`, value: safeMax - 20 }] : []),
+        ]
   emit('open-numpad', {
     title: t('Zielposition {0}', [axis.toUpperCase()]),
     unit: 'mm',
     initialValue: props.status?.position?.[idx] ?? 0,
-    min: Math.ceil(min),
-    max: Math.floor(max),
+    min: safeMin,
+    max: safeMax,
     allowDecimal: true,
-    presets: [
-      { label: '0', value: Math.max(0, Math.ceil(min)) },
-      { label: `${Math.round((min + max) / 2)}`, value: Math.round((min + max) / 2) },
-    ],
+    confirmPresets: true,
+    presets,
     onConfirm: target => props.send({ action: 'move_to', axis, target }),
   })
 }
@@ -143,6 +181,24 @@ const mountedToolId = computed(() => {
 })
 const mountedTool = computed(() => (mountedToolId.value != null ? props.status?.tools?.[mountedToolId.value] ?? null : null))
 const minExtrudeTemp = computed(() => props.status?.capabilities?.extrusionMin?.[mountedToolId.value ?? 0] ?? 170)
+const maxExtrudeDistance = computed(() => {
+  const id = mountedToolId.value ?? 0
+  return (
+    props.status?.capabilities?.toolMaxExtrudeOnlyDistance?.[id] ??
+    props.status?.capabilities?.maxExtrudeOnlyDistance ??
+    50
+  )
+})
+const extrudeLengths = computed(() => {
+  const filtered = BASE_EXTRUDE_LENGTHS.filter(len => len <= maxExtrudeDistance.value)
+  return filtered.length ? filtered : [Math.min(5, maxExtrudeDistance.value)]
+})
+
+watch(maxExtrudeDistance, maxDist => {
+  if (extrudeLength.value > maxDist) {
+    extrudeLength.value = extrudeLengths.value[extrudeLengths.value.length - 1]
+  }
+})
 
 const extrudeBlockReason = computed(() => {
   if (!props.online) return 'Keine aktuellen Druckerdaten.'
@@ -151,10 +207,36 @@ const extrudeBlockReason = computed(() => {
   if (props.status?.loadWatchActive) return 'Einlegehilfe ist scharf.'
   if (props.status?.printState === 'printing') return 'Während des Drucks gesperrt.'
   if (props.status?.idleState === 'Printing') return 'Drucker ist beschäftigt.'
-  if (isToolchanger.value && mountedToolId.value == null) return 'Kein Werkzeug aufgenommen.'
+  if (isToolchanger.value) {
+    if (props.status?.detectionConflict || props.status?.detectionMismatch || props.status?.toolchangerState === 'error') {
+      return 'Toolchanger prüfen.'
+    }
+    if (mountedToolId.value == null) return 'Kein Werkzeug aufgenommen.'
+  }
   if (mountedTool.value?.canExtrude !== true) return t('Kalt · ≥ {0} °C', [minExtrudeTemp.value])
   return ''
 })
+
+function openExtrudeTempNumpad() {
+  if (!enabled.value || mountedToolId.value == null) return
+  const id = mountedToolId.value
+  const max = props.status?.capabilities?.toolMax?.[id] ?? 300
+  emit('open-numpad', {
+    title: isToolchanger.value ? t('Werkzeug T{0}', [id]) : t('Extruder'),
+    unit: '°C',
+    initialValue: mountedTool.value?.target || 210,
+    min: 0,
+    max,
+    presets: [
+      { label: t('Aus'), value: 0 },
+      { label: '210°', value: 210 },
+      { label: '240°', value: 240 },
+      { label: '260°', value: 260 },
+    ],
+    onConfirm: target =>
+      props.send({ action: 'temperature', heater: id ? `extruder${id}` : 'extruder', target }),
+  })
+}
 
 function runExtrude(sign) {
   if (extrudeBlockReason.value) return
@@ -187,10 +269,10 @@ function macroReason(id) {
 <template>
   <section class="touch-move-view" :aria-label="t('Bewegen')">
     <div class="touch-subnav">
-      <button type="button" class="touch-subtab" :aria-pressed="mode === 'axes'" @click="mode = 'axes'">
+      <button type="button" class="touch-subtab" :aria-pressed="mode === 'axes'" @click="setMode('axes')">
         <Move :size="16" />{{ t('Achsen') }}
       </button>
-      <button type="button" class="touch-subtab" :aria-pressed="mode === 'extrude'" @click="mode = 'extrude'">
+      <button type="button" class="touch-subtab" :aria-pressed="mode === 'extrude'" @click="setMode('extrude')">
         <Disc :size="16" />{{ t('Extruder & Filament') }}
       </button>
       <div class="touch-subnav-coords">
@@ -235,7 +317,7 @@ function macroReason(id) {
             class="touch-dpad-btn touch-dpad-home"
             :class="{ homed: homed('x') && homed('y') && online }"
             :disabled="!!axisHomeReason('x') || !!axisHomeReason('y')"
-            @click="home('all')"
+            @click="home('xy')"
           >
             <Home :size="22" /><small>XY</small>
           </button>
@@ -333,7 +415,7 @@ function macroReason(id) {
             :disabled="!homing"
             @click="home('all')"
           >
-            <Home :size="16" />{{ t('Alle') }}
+            <Home :size="16" />{{ t('Alle homen') }}
           </button>
           <button
             v-if="levelingKind"
@@ -343,25 +425,26 @@ function macroReason(id) {
             :disabled="!motion || !allHomed"
             @click="send({ action: levelingKind })"
           >
-            {{ levelingKind === 'qgl' ? 'QGL' : 'Z-Tilt' }}
+            <Layers :size="16" />{{ levelingKind === 'qgl' ? 'QGL' : 'Z-Tilt' }}
           </button>
           <button
             v-if="status?.capabilities?.mesh"
             type="button"
-            class="touch-btn touch-btn-surface"
+            class="touch-btn"
+            :class="confirmKey === 'mesh' ? 'touch-btn-amber' : 'touch-btn-surface'"
             :disabled="!motion || !allHomed"
-            @click="send({ action: 'mesh' })"
+            @click="handleMeshCalibrate"
           >
-            {{ t('Bett-Mesh') }}
+            <Grid :size="16" />{{ confirmKey === 'mesh' ? t('Starten?') : t('Bett-Mesh') }}
           </button>
           <button
             type="button"
             class="touch-btn"
-            :class="confirmMotors ? 'touch-btn-danger' : 'touch-btn-surface'"
+            :class="confirmKey === 'motors' ? 'touch-btn-danger' : 'touch-btn-surface'"
             :disabled="!motion"
             @click="handleMotorsOff"
           >
-            <Power :size="16" />{{ confirmMotors ? t('Wirklich?') : t('Motoren aus') }}
+            <Power :size="16" />{{ confirmKey === 'motors' ? t('Wirklich?') : t('Motoren aus') }}
           </button>
         </div>
       </div>
@@ -373,11 +456,19 @@ function macroReason(id) {
         <strong>
           {{ isToolchanger ? (mountedToolId != null ? t('Aufgenommen: T{0}', [mountedToolId]) : t('Kein Werkzeug aufgenommen')) : t('Extruder') }}
         </strong>
-        <span class="touch-pill" :class="mountedTool?.canExtrude ? 'ok' : 'amber'">
+        <button
+          type="button"
+          class="touch-pill-btn"
+          :class="mountedTool?.canExtrude ? 'ok' : 'amber'"
+          :disabled="!enabled || mountedToolId == null"
+          @click="openExtrudeTempNumpad"
+        >
+          <Flame :size="14" />
           {{
-            mountedTool?.temperature != null ? `${Math.round(mountedTool.temperature)}°C · ` : ''
-          }}{{ mountedTool?.canExtrude ? t('Extrusion bereit') : t('Kalt · ≥ {0} °C', [minExtrudeTemp]) }}
-        </span>
+            mountedTool?.temperature != null ? `${Math.round(mountedTool.temperature)}°C` : '—'
+          }}{{ mountedTool?.target > 0 ? ` → ${Math.round(mountedTool.target)}°` : '' }}
+          · {{ mountedTool?.canExtrude ? t('Bereit') : t('Heizen') }}
+        </button>
       </div>
 
       <div class="touch-extrude-selectors">
@@ -385,7 +476,7 @@ function macroReason(id) {
           <span class="touch-field-lbl">{{ t('Länge (mm)') }}</span>
           <div class="touch-chip-row">
             <button
-              v-for="len in EXTRUDE_LENGTHS"
+              v-for="len in extrudeLengths"
               :key="len"
               type="button"
               class="touch-chip"

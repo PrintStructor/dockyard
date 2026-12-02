@@ -64,7 +64,7 @@ const DEFAULT_FALLBACK_PRESETS = [
   { name: 'ABS', bed: 110, tools: [255] },
 ]
 
-const EXTRUDE_LENGTHS = [5, 10, 25, 50, 100]
+const BASE_EXTRUDE_LENGTHS = [5, 10, 25, 50, 100]
 const EXTRUDE_SPEEDS = [2, 5, 10]
 
 const presets = ref(DEFAULT_FALLBACK_PRESETS)
@@ -174,6 +174,17 @@ const homing = computed(
 const extruderMax = computed(() => props.status?.capabilities?.toolMax?.[0] ?? null)
 const bedMax = computed(() => props.status?.capabilities?.bedMax ?? null)
 const minExtrudeTemp = computed(() => props.status?.capabilities?.extrusionMin?.[0] ?? 170)
+const maxExtrudeDistance = computed(() => props.status?.capabilities?.maxExtrudeOnlyDistance ?? 50)
+const extrudeLengths = computed(() => {
+  const filtered = BASE_EXTRUDE_LENGTHS.filter(len => len <= maxExtrudeDistance.value)
+  return filtered.length ? filtered : [Math.min(5, maxExtrudeDistance.value)]
+})
+
+watch(maxExtrudeDistance, maxDist => {
+  if (extrudeLength.value > maxDist) {
+    extrudeLength.value = extrudeLengths.value[extrudeLengths.value.length - 1]
+  }
+})
 
 const extrudeBlockReason = computed(() => {
   if (!props.online) return 'Keine aktuellen Druckerdaten.'
@@ -217,7 +228,7 @@ function presetExtruderTemp(preset) {
 }
 
 function preheatPairAllowed(e, b) {
-  if (!enabled.value) return false
+  if (!enabled.value || isPrinting.value) return false
   if (e == null && b == null) return false
   if (e != null && (extruderMax.value == null || e > extruderMax.value)) return false
   if (b != null && (bedMax.value == null || b > bedMax.value)) return false
@@ -245,7 +256,7 @@ function applyPreheatPreset(preset) {
 }
 
 function preheatStandby140() {
-  if (!enabled.value || extruderMax.value == null || extruderMax.value < 140) return
+  if (!enabled.value || isPrinting.value || extruderMax.value == null || extruderMax.value < 140) return
   emit('command', { action: 'temperature', heater: 'extruder', target: 140 })
 }
 
@@ -414,7 +425,7 @@ function resetMotorsConfirm() {
 
 function releaseMotors() {
   if (!motion.value) return
-  if (levelingApplied.value && !confirmMotors.value) {
+  if ((levelingApplied.value || props.status?.capabilities?.qgl) && !confirmMotors.value) {
     confirmMotors.value = true
     clearTimeout(confirmMotorsTimer)
     confirmMotorsTimer = setTimeout(resetMotorsConfirm, 5000)
@@ -729,7 +740,7 @@ onBeforeUnmount(() => {
             <button
               type="button"
               class="subtle-button single-preset-chip"
-              :disabled="!enabled || extruderMax == null || extruderMax < 140"
+              :disabled="!enabled || isPrinting || extruderMax == null || extruderMax < 140"
               :title="t('Düse auf 140 °C vorheizen (Standby)')"
               @click="preheatStandby140"
             >
@@ -1324,7 +1335,7 @@ onBeforeUnmount(() => {
           <div class="single-extrude-selectors">
             <div class="segmented single-extrude-chips" role="group" :aria-label="t('Extrusionslänge')">
               <button
-                v-for="len in EXTRUDE_LENGTHS"
+                v-for="len in extrudeLengths"
                 :key="len"
                 type="button"
                 :aria-pressed="extrudeLength === len"

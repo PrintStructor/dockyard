@@ -10,7 +10,7 @@
 [Unit]
 Description=DOCKYARD 800x480 Touch HMI Kiosk
 StartLimitIntervalSec=0
-After=systemd-user-sessions.service plymouth-quit-wait.service network-online.target moonraker.service
+After=systemd-user-sessions.service plymouth-quit-wait.service network-online.target moonraker.service dockyard.service
 Wants=dbus.socket systemd-logind.service network-online.target
 After=dbus.socket systemd-logind.service
 ConditionPathExists=/dev/tty0
@@ -29,6 +29,10 @@ TTYPath=/dev/tty7
 TTYReset=yes
 TTYVHangup=yes
 TTYVTDisallocate=yes
+Nice=5
+OOMScoreAdjust=500
+MemoryHigh=384M
+MemoryMax=512M
 ExecStart=/usr/bin/xinit /home/pi/dockyard/deploy/start-kiosk.sh -- :0 vt7 -nocursor -nolisten tcp
 Restart=always
 RestartSec=3

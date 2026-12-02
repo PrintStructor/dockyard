@@ -55,6 +55,8 @@ async function serveFile(res, filePath, isHead) {
   res.setHeader('Content-Type', contentType)
   res.setHeader('Content-Length', body.byteLength)
   res.setHeader('Cache-Control', cacheControl)
+  res.setHeader('X-Content-Type-Options', 'nosniff')
+  res.setHeader('X-Frame-Options', 'DENY')
   res.end(isHead ? undefined : body)
 }
 
@@ -69,7 +71,14 @@ export function createProductionServer({ rootDir = distRoot } = {}) {
       }
 
       const isHead = req.method === 'HEAD'
-      const pathname = new URL(req.url, 'http://localhost').pathname
+      let pathname
+      try {
+        pathname = new URL(req.url ?? '/', 'http://localhost').pathname
+      } catch {
+        res.statusCode = 400
+        res.end('Bad Request')
+        return
+      }
       const resolved = resolveStaticPath(pathname, rootDir)
       if (!resolved) {
         res.statusCode = 400

@@ -36,12 +36,20 @@ export function capabilities(raw) {
     Number.isFinite(Number(config[name]?.max_temp)) ? Math.max(0, Number(config[name].max_temp) - 5) : null
   const qgl = !!config['quad_gantry_level']
   const zTilt = !!config['z_tilt']
+  const extrudeLimit = name => {
+    const rawMax = Number(config[name]?.max_extrude_only_distance)
+    return Number.isFinite(rawMax) && rawMax > 0 ? Math.min(150, Math.floor(rawMax)) : 50
+  }
 
   return {
     isToolchanger,
     toolCount,
     bedMax: limit('heater_bed'),
     toolMax: Array.from({ length: toolCount }, (_, i) => limit(i ? `extruder${i}` : 'extruder')),
+    maxExtrudeOnlyDistance: extrudeLimit('extruder'),
+    toolMaxExtrudeOnlyDistance: Array.from({ length: toolCount }, (_, i) =>
+      extrudeLimit(i ? `extruder${i}` : 'extruder'),
+    ),
     qgl,
     zTilt,
     leveling: qgl ? 'qgl' : zTilt ? 'z_tilt' : null,
@@ -102,7 +110,7 @@ export function commandFor(input, raw) {
         set_led: ['action', 'led', 'red', 'green', 'blue', 'white'],
         macro: ['action', 'name', 'params'],
         save_config: ['action'],
-        preheat: ['action', 'extruder', 'bed'],
+        preheat: ['action', 'extruder', 'bed', 'tool', 'allTools'],
         led: ['action', 'profile'],
         fan: ['action', 'fan', 'percent'],
         console: ['action', 'script'],
@@ -265,10 +273,38 @@ export function commandFor(input, raw) {
     }
     const cfg = raw.configfile?.settings ?? raw.configfile?.config ?? {}
     const macroKey = `gcode_macro ${input.name.toLowerCase()}`
-    if (!Object.keys(cfg).some(k => k.toLowerCase() === macroKey)) {
+    const matchedKey = Object.keys(cfg).find(k => k.toLowerCase() === macroKey)
+    if (!matchedKey) {
       fail(`Makro ${input.name} ist auf diesem Drucker nicht konfiguriert.`, 409)
     }
     const macroUpper = input.name.toUpperCase()
+    const macroGcode = String(cfg[matchedKey]?.gcode ?? '')
+    const isRecoveryMacro = /^(?:INITIALIZE_TOOLCHANGER|STOP_CRASH_DETECTION|CANCEL_PRINT|RESUME)$/i.test(macroUpper)
+    if (printState === 'paused') {
+      const dangerousPausedName =
+        /^(?:G28|G32|QUAD_GANTRY_LEVEL|FINE_QUAD_GANTRY_LEVEL|Z_TILT_ADJUST|BED_MESH_CALIBRATE|PRINT_START|START_PRINT|HOME_.*|NUDGE_.*|BEACON_CALIBRATE.*|BEACON_POKE.*|BEACON_MEASURE.*|SHAPER_CALIBRATE.*|AXES_SHAPER.*|COMPARE_BELTS.*|CREATE_VIBRATIONS.*|BED_SCREWS_ADJUST|SCREWS_TILT_CALCULATE|PROBE_CALIBRATE|Z_ENDSTOP_CALIBRATE)$/i.test(
+          macroUpper,
+        )
+      const dangerousPausedBody = /\b(?:G28|QUAD_GANTRY_LEVEL|Z_TILT_ADJUST|BED_MESH_CALIBRATE)\b/i.test(macroGcode)
+      if (dangerousPausedName || dangerousPausedBody) {
+        fail(`Makro ${macroUpper} (Homing/Leveling/Start) ist während einer Druckpause gesperrt.`, 409)
+      }
+    }
+    const tcMacro = raw.toolchanger
+    if (tcMacro && !isRecoveryMacro) {
+      const tcMacroCount = detectToolCount(raw)
+      const conflict =
+        Array.from({ length: tcMacroCount }, (_, id) => raw[`tool T${id}`]?.detect_state === 1).filter(Boolean).length > 1
+      if (conflict) {
+        fail('Mehrere Werkzeuge melden eine Verbindung. Erkennung prüfen.', 409)
+      }
+      if (tcMacro.status === 'error') {
+        fail('Toolchanger ist im Fehlerzustand. Zuerst initialisieren oder Fehler beheben.', 409)
+      }
+      if (tcMacro.has_detection && tcMacro.tool_number !== tcMacro.detected_tool_number) {
+        fail('Werkzeugerkennung stimmt nicht mit dem aktiven Werkzeug überein.', 409)
+      }
+    }
     const paramParts = []
     if (input.params !== undefined && input.params !== null) {
       if (typeof input.params !== 'object' || Array.isArray(input.params)) {
@@ -347,13 +383,31 @@ export function commandFor(input, raw) {
     if (!finite(dist) || Math.abs(dist) < 0.5 || Math.abs(dist) > 150) {
       fail('Extrusionslänge muss zwischen 0,5 und 150 mm liegen.')
     }
+    const maxExtrude = limits.toolMaxExtrudeOnlyDistance?.[toolId] ?? limits.maxExtrudeOnlyDistance ?? 50
+    if (Math.abs(dist) > maxExtrude) {
+      fail(`Extrusionslänge überschreitet max_extrude_only_distance (${maxExtrude} mm).`)
+    }
     const speed = input.speed === undefined ? 5 : input.speed
     if (!finite(speed) || speed < 1 || speed > 30) {
       fail('Extrusionsgeschwindigkeit muss zwischen 1 und 30 mm/s liegen.')
     }
     const extruderKey = toolId ? `extruder${toolId}` : 'extruder'
-    if (limits.isToolchanger && raw.toolchanger?.tool_number !== toolId) {
-      fail('Dieses Werkzeug ist nicht aufgenommen. Zum manuellen Extrudieren zuerst aufnehmen.', 409)
+    if (limits.isToolchanger) {
+      const tcExt = raw.toolchanger
+      const conflict =
+        Array.from({ length: limits.toolCount }, (_, id) => raw[`tool T${id}`]?.detect_state === 1).filter(Boolean).length > 1
+      if (conflict) {
+        fail('Mehrere Werkzeuge melden eine Verbindung. Erkennung prüfen.', 409)
+      }
+      if (tcExt?.status && tcExt.status !== 'ready') {
+        fail('Toolchanger ist nicht bereit. Zuerst initialisieren oder Fehler beheben.', 409)
+      }
+      if (tcExt?.has_detection && tcExt.tool_number !== tcExt.detected_tool_number) {
+        fail('Werkzeugerkennung stimmt nicht mit dem aktiven Werkzeug überein.', 409)
+      }
+      if (tcExt?.tool_number !== toolId) {
+        fail('Dieses Werkzeug ist nicht aufgenommen. Zum manuellen Extrudieren zuerst aufnehmen.', 409)
+      }
     }
     const minTemp = limits.extrusionMin?.[toolId] ?? 170
     if (raw[extruderKey]?.can_extrude !== true) {
@@ -451,6 +505,13 @@ export function commandFor(input, raw) {
   }
   if (
     motion &&
+    tc?.status === 'error' &&
+    action !== 'motors_off'
+  ) {
+    fail('Toolchanger ist im Fehlerzustand. Zuerst initialisieren oder Fehler beheben.', 409)
+  }
+  if (
+    motion &&
     tc?.has_detection &&
     tc.tool_number !== tc.detected_tool_number &&
     !(action === 'home' && canHomeBeforeInitialization(raw))
@@ -463,10 +524,10 @@ export function commandFor(input, raw) {
   let asyncJob = false
 
   if (action === 'home') {
-    if (!['all', 'x', 'y', 'z'].includes(input.axis)) fail('Ungültige Homing-Achse.')
+    if (!['all', 'xy', 'x', 'y', 'z'].includes(input.axis)) fail('Ungültige Homing-Achse.')
     if (input.axis === 'z') requireAxes('xy')
-    script = input.axis === 'all' ? 'G28' : `G28 ${input.axis.toUpperCase()}`
-    label = input.axis === 'all' ? 'Alle Achsen homen' : `${input.axis.toUpperCase()} homen`
+    script = input.axis === 'all' ? 'G28' : input.axis === 'xy' ? 'G28 X Y' : `G28 ${input.axis.toUpperCase()}`
+    label = input.axis === 'all' ? 'Alle Achsen homen' : input.axis === 'xy' ? 'X + Y homen' : `${input.axis.toUpperCase()} homen`
     asyncJob = true
   } else if (action === 'jog') {
     if (!['x', 'y', 'z'].includes(input.axis) || !finite(input.distance) || ![0.1, 1, 10, 25, 50, 100].includes(Math.abs(input.distance))) {
@@ -501,9 +562,22 @@ export function commandFor(input, raw) {
     if (target < min || target > max) {
       fail('Dieser Schritt überschreitet den Verfahrbereich.', 409)
     }
+    // UI displays & validates machine coordinates (toolhead.position), while G90 G1 uses G-code coordinates
+    // shifted by homing_origin / tool offsets. Convert machine target -> G-code coordinate so negative tool
+    // Z-offsets never drive the nozzle below machine Z=0 into the PEI bed.
+    const machinePos = raw.toolhead?.position?.[i]
+    const gcodePos = raw.gcode_move?.gcode_position?.[i]
+    const homingOrigin = raw.gcode_move?.homing_origin?.[i]
+    const coordOffset =
+      finite(machinePos) && finite(gcodePos)
+        ? machinePos - gcodePos
+        : finite(homingOrigin)
+          ? homingOrigin
+          : 0
+    const gcodeTarget = Number((target - coordOffset).toFixed(3)) || 0
     const axis = input.axis.toUpperCase()
     const feed = input.axis === 'z' ? 600 : 3000
-    script = `SAVE_GCODE_STATE NAME=DOCKYARD_UI_MOVE\nG90\nG1 ${axis}${target} F${feed}\nM400\nRESTORE_GCODE_STATE NAME=DOCKYARD_UI_MOVE MOVE=0`
+    script = `SAVE_GCODE_STATE NAME=DOCKYARD_UI_MOVE\nG90\nG1 ${axis}${gcodeTarget} F${feed}\nM400\nRESTORE_GCODE_STATE NAME=DOCKYARD_UI_MOVE MOVE=0`
     label = `${axis} auf ${target} mm`
   } else if (action === 'temperature') {
     const limits = capabilities(raw)
@@ -541,19 +615,44 @@ export function commandFor(input, raw) {
     script = `SET_HEATER_TEMPERATURE HEATER=${gcodeHeater} TARGET=${input.target}`
     label = `${heaterLabel} auf ${input.target} °C`
   } else if (action === 'preheat') {
+    if (printState === 'printing') {
+      fail('Vorheiz-Presets sind während eines aktiven Drucks gesperrt.', 409)
+    }
     const limits = capabilities(raw)
     const hasExtruder = input.extruder !== undefined && input.extruder !== null
     const hasBed = input.bed !== undefined && input.bed !== null
     if (!hasExtruder && !hasBed) fail('Mindestens eine Zieltemperatur angeben.')
+    const allTools = input.allTools === true
+    if (input.allTools !== undefined && typeof input.allTools !== 'boolean') {
+      fail('Ungültiger Parameter allTools.')
+    }
+    if (allTools && (limits.toolCount <= 1 || printState === 'paused' || raw.idle_timeout?.state === 'Printing')) {
+      fail('Gemeinsames Vorheizen aller Werkzeuge ist aktuell gesperrt.', 409)
+    }
     const lines = []
     const parts = []
     if (hasExtruder) {
       if (!finite(input.extruder) || !Number.isInteger(input.extruder)) fail('Ungültige Temperaturangabe.')
-      const max = limits.toolMax[0]
-      if (max == null) fail('Temperaturgrenze ist unbekannt.', 409)
-      if (input.extruder < 0 || input.extruder > max) fail(`Zieltemperatur muss zwischen 0 und ${max} °C liegen.`)
-      lines.push(`SET_HEATER_TEMPERATURE HEATER=extruder TARGET=${input.extruder}`)
-      parts.push(`Extruder ${input.extruder} °C`)
+      if (allTools) {
+        if (input.extruder < 0 || limits.toolMax.some(max => max == null || input.extruder > max)) {
+          fail('Temperaturgrenzen der Werkzeuge prüfen.')
+        }
+        for (let id = 0; id < limits.toolCount; id++) {
+          lines.push(`SET_HEATER_TEMPERATURE HEATER=${id ? `extruder${id}` : 'extruder'} TARGET=${input.extruder}`)
+        }
+        parts.push(`Alle Tools ${input.extruder} °C`)
+      } else {
+        const toolIdx = input.tool === undefined ? 0 : input.tool
+        if (!Number.isInteger(toolIdx) || toolIdx < 0 || toolIdx >= limits.toolCount) {
+          fail('Ungültiges Werkzeug.')
+        }
+        const max = limits.toolMax[toolIdx]
+        if (max == null) fail('Temperaturgrenze ist unbekannt.', 409)
+        if (input.extruder < 0 || input.extruder > max) fail(`Zieltemperatur muss zwischen 0 und ${max} °C liegen.`)
+        const heaterName = toolIdx ? `extruder${toolIdx}` : 'extruder'
+        lines.push(`SET_HEATER_TEMPERATURE HEATER=${heaterName} TARGET=${input.extruder}`)
+        parts.push(`${limits.toolCount > 1 ? `T${toolIdx}` : 'Extruder'} ${input.extruder} °C`)
+      }
     }
     if (hasBed) {
       if (!finite(input.bed) || !Number.isInteger(input.bed)) fail('Ungültige Temperaturangabe.')

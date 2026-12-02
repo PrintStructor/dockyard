@@ -187,7 +187,7 @@ function resetMotorsConfirm() {
 
 function releaseMotors() {
   if (!motion.value) return
-  if (levelingApplied.value && !confirmMotors.value) {
+  if ((levelingApplied.value || props.status?.capabilities?.qgl) && !confirmMotors.value) {
     confirmMotors.value = true
     clearTimeout(confirmMotorsTimer)
     confirmMotorsTimer = setTimeout(resetMotorsConfirm, 5000)
@@ -889,6 +889,7 @@ watch(motion, allowed => {
 
       <MacroDeck
         v-if="publicMacros.length"
+        class="macro-deck"
         :macros="publicMacros"
         :printer-id="printerId"
         :enabled="macroEnabled"

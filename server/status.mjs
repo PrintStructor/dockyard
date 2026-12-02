@@ -50,6 +50,49 @@ const color = value =>
     ? [0, 1, 2, 3].map(i => Math.min(1, Math.max(0, value[i] ?? 0)))
     : null
 
+const publicMacrosCache = new WeakMap()
+const neoEffectRegexCache = new Map()
+
+function getNeoEffectRegex(neoShort) {
+  let re = neoEffectRegexCache.get(neoShort)
+  if (!re) {
+    re = new RegExp(`neopixel:${neoShort.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?:\\s|$)`, 'i')
+    if (neoEffectRegexCache.size > 64) neoEffectRegexCache.clear()
+    neoEffectRegexCache.set(neoShort, re)
+  }
+  return re
+}
+
+function getCachedPublicMacros(config) {
+  if (!config || typeof config !== 'object') return []
+  const cached = publicMacrosCache.get(config)
+  if (cached) return cached
+  const computed = Object.keys(config)
+    .filter(key => key.toLowerCase().startsWith('gcode_macro '))
+    .map(key => key.slice(12).trim())
+    .filter(
+      name =>
+        /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(name) &&
+        (!/^[GMT]\d+(\.\d+)?$/i.test(name) || ALLOWED_GCODE_MACROS.has(name.toUpperCase())) &&
+        !INTERNAL_PUBLIC_MACROS.has(name.toUpperCase()),
+    )
+    .map(name => {
+      const macroCfg = config[`gcode_macro ${name.toLowerCase()}`] ?? {}
+      return {
+        name: name.toUpperCase(),
+        label: formatSensorLabel(name),
+        description:
+          typeof macroCfg.description === 'string' && macroCfg.description.trim() !== 'G-Code macro'
+            ? macroCfg.description.trim()
+            : null,
+        params: extractMacroParams(macroCfg.gcode),
+      }
+    })
+    .sort((a, b) => a.name.localeCompare(b.name))
+  publicMacrosCache.set(config, computed)
+  return computed
+}
+
 export function extractMacroParams(gcode) {
   if (typeof gcode !== 'string' || !gcode.includes('params')) return []
   const found = new Map()
@@ -275,7 +318,7 @@ export function normalizeStatus(status, at = new Date().toISOString()) {
       },
       effects: neoShort
         ? effects
-            .filter(effect => new RegExp(`neopixel:${neoShort.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?:\\s|$)`, 'i').test(effect.leds))
+            .filter(effect => getNeoEffectRegex(neoShort).test(effect.leds))
             .map(effect => effect.name)
         : [],
       temperature: finite(extruder.temperature),
@@ -421,28 +464,7 @@ export function normalizeStatus(status, at = new Date().toISOString()) {
     })
     .sort((a, b) => a.label.localeCompare(b.label))
 
-  const publicMacros = Object.keys(config)
-    .filter(key => key.toLowerCase().startsWith('gcode_macro '))
-    .map(key => key.slice(12).trim())
-    .filter(
-      name =>
-        /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(name) &&
-        (!/^[GMT]\d+(\.\d+)?$/i.test(name) || ALLOWED_GCODE_MACROS.has(name.toUpperCase())) &&
-        !INTERNAL_PUBLIC_MACROS.has(name.toUpperCase()),
-    )
-    .map(name => {
-      const macroCfg = config[`gcode_macro ${name.toLowerCase()}`] ?? {}
-      return {
-        name: name.toUpperCase(),
-        label: formatSensorLabel(name),
-        description:
-          typeof macroCfg.description === 'string' && macroCfg.description.trim() !== 'G-Code macro'
-            ? macroCfg.description.trim()
-            : null,
-        params: extractMacroParams(macroCfg.gcode),
-      }
-    })
-    .sort((a, b) => a.name.localeCompare(b.name))
+  const publicMacros = getCachedPublicMacros(config)
 
   const bedScrews =
     status.bed_screws || config.bed_screws
@@ -611,7 +633,13 @@ export function normalizeStatus(status, at = new Date().toISOString()) {
       target: finite(status.heater_bed?.target),
       power: finite(status.heater_bed?.power),
     },
-    chamber: sensor('Chamber'),
+    chamber:
+      sensor('Chamber') ??
+      sensor('chamber') ??
+      finite(status['temperature_fan chamber']?.temperature) ??
+      finite(status['temperature_fan Chamber']?.temperature) ??
+      finite(status['heater_generic chamber']?.temperature) ??
+      finite(status['heater_generic chamber_heater']?.temperature),
     raspberryPi: sensor('raspberry_pi'),
     octopus: sensor('Octopus'),
     rp2350: sensor('rp2350'),

@@ -3,8 +3,10 @@ import assert from 'node:assert/strict'
 import { readdir, readFile } from 'node:fs/promises'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { translate, savedLanguage, storageKey } from '../src/i18n.mjs'
+import { translate, savedLanguage, storageKey, ensureLanguageLoaded } from '../src/i18n.mjs'
 import en from '../src/locales/en.json' with { type: 'json' }
+
+await ensureLanguageLoaded('en')
 
 test('dynamic command feedback, guards and parameters are localized without changing identifiers', () => {
   assert.equal(translate('Alle Tools auf 140 °C: abgeschlossen.', 'en'), 'All tools to 140 °C: completed.')

@@ -2,9 +2,10 @@ import http from 'node:http'
 import https from 'node:https'
 import { createMaterialsReader } from './materials.mjs'
 import { createLiveFeed } from './live.mjs'
-import { normalizeStatus } from './status.mjs'
+import { normalizeStatus, detectToolCount } from './status.mjs'
 import { temperatureHistory, inferExtruderCountFromStore } from './temperature.mjs'
 import { capabilities, commandFor, ControlError, isOriginWriteAllowed, sameOriginRequest } from './control.mjs'
+import { defaultBacklight } from './backlight.mjs'
 import { executeGcodeScript, executeMoonrakerRpc, AbortedCommandError } from './ws-rpc.mjs'
 import {
   validateGcodeFilename,
@@ -119,44 +120,607 @@ function defaultFetchUpstream(url, init = {}) {
   return fetch(url, { redirect: 'error', ...init })
 }
 
+const ALLOWED_RASTER_IMAGE_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp', 'image/gif'])
+const ENGINE_IDLE_TTL_MS = 10 * 60 * 1000
+
+function parseContentTypeMime(rawHeader) {
+  return String(rawHeader ?? '')
+    .split(';')[0]
+    .trim()
+    .toLowerCase()
+}
+
+function formatAttachmentHeader(rawName) {
+  const base = String(rawName || 'download').split('/').pop() || 'download'
+  const asciiSafe =
+    base
+      .replace(/[^\x20-\x7e]/g, '_')
+      .replace(/["\\;\r\n]/g, '_')
+      .trim() || 'download'
+  const encoded = encodeURIComponent(base).replace(/['()*]/g, c => `%${c.charCodeAt(0).toString(16).toUpperCase()}`)
+  return `attachment; filename="${asciiSafe}"; filename*=UTF-8''${encoded}`
+}
+
+async function readResponseBytesCapped(response, maxBytes, tooLargeMessage) {
+  const declared = Number(response.headers?.get?.('content-length'))
+  if (Number.isFinite(declared) && declared > maxBytes) {
+    try {
+      await response.body?.cancel?.()
+    } catch {
+      // Ignore stream cancel errors.
+    }
+    throw new ControlError(tooLargeMessage, 413)
+  }
+  if (!response.body || typeof response.body.getReader !== 'function') {
+    const buf = Buffer.from(await response.arrayBuffer())
+    if (buf.length > maxBytes) throw new ControlError(tooLargeMessage, 413)
+    return buf
+  }
+  const reader = response.body.getReader()
+  const chunks = []
+  let total = 0
+  try {
+    while (true) {
+      const { done, value } = await reader.read()
+      if (done) break
+      const buf = Buffer.from(value.buffer, value.byteOffset, value.byteLength)
+      total += buf.length
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {})
+        throw new ControlError(tooLargeMessage, 413)
+      }
+      chunks.push(buf)
+    }
+  } finally {
+    reader.releaseLock?.()
+  }
+  return Buffer.concat(chunks, total)
+}
+
+async function readResponseTailBytes(response, tailBytes) {
+  if (!response.body || typeof response.body.getReader !== 'function') {
+    const buf = Buffer.from(await response.arrayBuffer())
+    return {
+      buf: buf.length > tailBytes ? buf.subarray(buf.length - tailBytes) : buf,
+      streamedTotal: buf.length,
+    }
+  }
+  const reader = response.body.getReader()
+  const chunks = []
+  let buffered = 0
+  let streamedTotal = 0
+  try {
+    while (true) {
+      const { done, value } = await reader.read()
+      if (done) break
+      const buf = Buffer.from(value.buffer, value.byteOffset, value.byteLength)
+      streamedTotal += buf.length
+      if (buf.length >= tailBytes) {
+        chunks.length = 0
+        chunks.push(buf.subarray(buf.length - tailBytes))
+        buffered = tailBytes
+      } else {
+        chunks.push(buf)
+        buffered += buf.length
+        while (buffered > tailBytes && chunks.length > 1) {
+          const overflow = buffered - tailBytes
+          if (chunks[0].length <= overflow) {
+            buffered -= chunks[0].length
+            chunks.shift()
+          } else {
+            chunks[0] = chunks[0].subarray(overflow)
+            buffered = tailBytes
+            break
+          }
+        }
+      }
+    }
+  } finally {
+    reader.releaseLock?.()
+  }
+  return { buf: Buffer.concat(chunks, buffered), streamedTotal }
+}
+
 export function createPrinterRuntime({
   store = defaultSettingsStore,
   modelStore = defaultModelStore,
   fetchImpl = defaultFetchUpstream,
+  backlight = defaultBacklight,
   pinnedPrinterId = null,
 } = {}) {
   const fetchUpstream = fetchImpl
-  const getActive = () => {
-    if (pinnedPrinterId) {
-      const found = store.getSettings().printers.find(p => p.id === pinnedPrinterId)
-      if (found) return found
+
+  // Root coordinator: maintains ONE single engine per printerId so unpinned Desktop ('/')
+  // and pinned Touch Kiosk ('?printer=<activeId>') share locks, WS, E-stop aborts & caches.
+  if (!pinnedPrinterId) {
+    const engines = new Map()
+    const getDefaultActive = () => (store.getActivePrinterRef ? store.getActivePrinterRef() : store.getActivePrinter())
+    const lookupProfile = id => {
+      const clean = String(id ?? '').trim().toLowerCase()
+      if (!clean) return null
+      return store.getPrinterRef
+        ? store.getPrinterRef(clean)
+        : (store.getSettings().printers.find(p => p.id === clean) ?? null)
     }
-    return store.getActivePrinter()
+
+    function evictIdleEngines() {
+      const now = Date.now()
+      const activeId = getDefaultActive()?.id
+      for (const [id, entry] of [...engines.entries()]) {
+        if (id === activeId) continue
+        if (now - entry.lastUsedAt < ENGINE_IDLE_TTL_MS) continue
+        if (entry.runtime.hasActiveWork()) continue
+        entry.runtime.closeLiveFeed()
+        engines.delete(id)
+      }
+    }
+
+    function getEngine(printerId) {
+      const profile = lookupProfile(printerId)
+      if (!profile) return null
+      evictIdleEngines()
+      let entry = engines.get(profile.id)
+      if (entry && entry.url !== profile.url) {
+        entry.url = profile.url
+        entry.runtime.notifySettingsChange({ activePrinterChanged: false, printerUrlChanged: true })
+      }
+      if (!entry) {
+        entry = {
+          url: profile.url,
+          lastUsedAt: Date.now(),
+          runtime: createPrinterRuntime({
+            store,
+            modelStore,
+            fetchImpl,
+            backlight,
+            pinnedPrinterId: profile.id,
+          }),
+        }
+        engines.set(profile.id, entry)
+      } else {
+        entry.lastUsedAt = Date.now()
+      }
+      return entry.runtime
+    }
+
+    function getActiveEngine() {
+      const active = getDefaultActive()
+      return getEngine(active.id)
+    }
+
+    function enrichPublicSettings(publicSettings) {
+      if (!publicSettings || typeof publicSettings !== 'object') return publicSettings
+      const printers = (publicSettings.printers ?? []).map(p => ({
+        ...p,
+        customModels: modelStore.describePrinter(p.id),
+      }))
+      const activePrinter = publicSettings.activePrinter
+        ? {
+            ...publicSettings.activePrinter,
+            customModels: modelStore.describePrinter(publicSettings.activePrinter.id),
+          }
+        : null
+      return { ...publicSettings, printers, activePrinter }
+    }
+
+    function buildRuntimeMeta(req) {
+      const reqOrigin = requestOriginFor(req)
+      const syntheticReq = {
+        headers: {
+          origin: reqOrigin,
+          host: req?.headers?.host,
+        },
+      }
+      const canWrite = isOriginWriteAllowed(syntheticReq, store.getEffectiveAllowedOrigins(), {
+        allowLanOrigins: store.isLanOriginAllowed(),
+      })
+      return {
+        host: serverHost,
+        port: serverPort,
+        requestOrigin: reqOrigin,
+        canWrite,
+      }
+    }
+
+    function assertNoActiveJobForIds(printerIds) {
+      for (const id of printerIds) {
+        const entry = engines.get(id)
+        if (!entry) continue
+        entry.runtime.assertNoActiveJobForSwitch()
+      }
+    }
+
+    function broadcastModelsSettings() {
+      const payload = {
+        ...enrichPublicSettings(store.getPublicSettings()),
+        activePrinterChanged: false,
+        printerUrlChanged: false,
+      }
+      for (const entry of engines.values()) {
+        entry.runtime.emitSettingsEvent(payload)
+      }
+    }
+
+    function applyCoordinatorSettingsChange(change) {
+      const { activePrinterChanged, previousPrinter, activePrinter } = change
+      const currentPrinters = new Map(store.getSettings().printers.map(p => [p.id, p]))
+      const publicSettings = enrichPublicSettings(store.getPublicSettings())
+
+      // Move unpinned SSE clients (Desktop) seamlessly when the global active printer changes,
+      // while leaving pinned '?printer=<id>' Kiosk streams untouched on their own engine.
+      if (activePrinterChanged && previousPrinter?.id && activePrinter?.id && previousPrinter.id !== activePrinter.id) {
+        const oldEntry = engines.get(previousPrinter.id)
+        if (oldEntry) {
+          oldEntry.runtime.emitSettingsEvent({
+            ...publicSettings,
+            activePrinterChanged: true,
+            printerUrlChanged: Boolean(change.printerUrlChanged),
+          })
+          const moved = oldEntry.runtime.detachUnpinnedSseClients()
+          if (moved.length > 0) {
+            const nextEngine = getEngine(activePrinter.id)
+            nextEngine?.attachUnpinnedSseClients(moved)
+          }
+        }
+      }
+
+      for (const [id, entry] of [...engines.entries()]) {
+        const profile = currentPrinters.get(id)
+        if (!profile) {
+          entry.runtime.closeLiveFeed()
+          engines.delete(id)
+        } else if (entry.url !== profile.url) {
+          entry.url = profile.url
+          entry.runtime.notifySettingsChange({
+            activePrinterChanged: false,
+            printerUrlChanged: true,
+          })
+        } else if (!(activePrinterChanged && id === previousPrinter?.id)) {
+          entry.runtime.notifySettingsChange({
+            activePrinterChanged: false,
+            printerUrlChanged: false,
+          })
+        }
+      }
+    }
+
+    async function probeMoonrakerConnection(rawUrl) {
+      let url
+      try {
+        url = normalizePrinterOrigin(rawUrl)
+      } catch (err) {
+        throw new ControlError(err.message, 400)
+      }
+      const started = Date.now()
+      try {
+        const infoRes = await fetchUpstream(`${url}/server/info`, { signal: AbortSignal.timeout(3500) })
+        const latencyMs = Date.now() - started
+        if (!infoRes.ok) {
+          return { ok: false, url, latencyMs, error: `Moonraker antwortete mit HTTP ${infoRes.status}.` }
+        }
+        const infoJson = await infoRes.json().catch(() => null)
+        const serverInfo = infoJson?.result ?? null
+        if (!serverInfo || typeof serverInfo !== 'object') {
+          return { ok: false, url, latencyMs, error: 'Unerwartete Antwort (kein Moonraker-Endpunkt).' }
+        }
+        let printerInfo = null
+        try {
+          const pRes = await fetchUpstream(`${url}/printer/info`, { signal: AbortSignal.timeout(2500) })
+          if (pRes.ok) printerInfo = (await pRes.json().catch(() => null))?.result ?? null
+        } catch {
+          printerInfo = null
+        }
+        return {
+          ok: true,
+          url,
+          latencyMs,
+          moonrakerVersion: typeof serverInfo.moonraker_version === 'string' ? serverInfo.moonraker_version : null,
+          klippyState: typeof serverInfo.klippy_state === 'string' ? serverInfo.klippy_state : null,
+          hostname: typeof printerInfo?.hostname === 'string' ? printerInfo.hostname : null,
+          softwareVersion: typeof printerInfo?.software_version === 'string' ? printerInfo.software_version : null,
+        }
+      } catch (err) {
+        const latencyMs = Date.now() - started
+        const message =
+          err?.name === 'TimeoutError'
+            ? 'Zeitüberschreitung (3,5 s) — Adresse oder Port nicht erreichbar.'
+            : err?.cause?.code === 'ECONNREFUSED'
+              ? 'Verbindung abgelehnt — läuft Moonraker/Nginx auf dieser Adresse?'
+              : err?.message || 'Verbindung fehlgeschlagen.'
+        return { ok: false, url, latencyMs, error: message }
+      }
+    }
+
+    async function readJsonCoord(req, max = 64_000) {
+      const chunks = []
+      let total = 0
+      for await (const chunk of req) {
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+        total += buf.length
+        if (total > max) throw new ControlError('Anfrage zu groß.', 413)
+        chunks.push(buf)
+      }
+      try {
+        return JSON.parse(Buffer.concat(chunks).toString('utf8'))
+      } catch {
+        throw new ControlError('Ungültiges JSON.')
+      }
+    }
+
+    async function readRawBodyCoord(req, max = MAX_MODEL_BYTES) {
+      const declared = Number(req.headers['content-length'])
+      if (Number.isFinite(declared) && declared > max) {
+        req.resume()
+        throw new ControlError('Die GLB-Datei überschreitet das Limit von 25 MB. Bitte zuerst mit scripts/optimize-dockyard-glb.sh komprimieren.', 413)
+      }
+      const chunks = []
+      let total = 0
+      for await (const chunk of req) {
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+        total += buf.length
+        if (total > max) {
+          throw new ControlError('Die GLB-Datei überschreitet das Limit von 25 MB. Bitte zuerst mit scripts/optimize-dockyard-glb.sh komprimieren.', 413)
+        }
+        chunks.push(buf)
+      }
+      return Buffer.concat(chunks)
+    }
+
+    function rootMiddleware(req, res, next) {
+      let parsedUrl
+      try {
+        parsedUrl = new URL(req.url ?? '/', 'http://localhost')
+      } catch {
+        res.statusCode = 400
+        res.setHeader('Content-Type', 'application/json')
+        res.end(JSON.stringify({ error: 'Ungültige Anfrage-URL.' }))
+        return
+      }
+      const path = parsedUrl.pathname
+      if (!path.startsWith('/api/')) return next()
+      res.setHeader('Cache-Control', 'no-store')
+
+      const json = (code, value) => {
+        if (res.destroyed) return
+        res.statusCode = code
+        res.setHeader('Content-Type', 'application/json')
+        res.end(JSON.stringify(value))
+      }
+
+      const settingsRoute = path.match(/^\/api\/settings(?:\/(switch|test))?$/)
+      const modelRoute = path.match(/^\/api\/models\/([a-z0-9][a-z0-9_-]{0,31})\/(toolhead|printer)$/)
+      const isBacklightRoute = path === '/api/system/backlight'
+
+      if (!settingsRoute && !modelRoute && !isBacklightRoute) {
+        const requestedPrinterId = String(
+          parsedUrl.searchParams.get('printer') ?? req.headers?.['x-dockyard-printer'] ?? '',
+        )
+          .trim()
+          .toLowerCase()
+        if (requestedPrinterId) {
+          const engine = getEngine(requestedPrinterId)
+          if (!engine) return json(404, { error: 'Druckerprofil nicht gefunden.' })
+          return engine.printerMiddleware(req, res, next, { unpinned: false })
+        }
+        const activeEngine = getActiveEngine()
+        if (!activeEngine) return json(404, { error: 'Kein Druckerprofil konfiguriert.' })
+        return activeEngine.printerMiddleware(req, res, next, { unpinned: true })
+      }
+
+      // Host-level routes: /api/settings*, /api/models*, /api/system/backlight
+      const settingsSub = settingsRoute?.[1]
+      const isSettingsGet = path === '/api/settings' && req.method === 'GET'
+      const isModelGet = Boolean(modelRoute) && req.method === 'GET'
+      const isModelWrite = Boolean(modelRoute) && (req.method === 'POST' || req.method === 'DELETE')
+      const isBacklightGet = isBacklightRoute && req.method === 'GET'
+      const write =
+        !isSettingsGet &&
+        !isModelGet &&
+        !isBacklightGet &&
+        (Boolean(settingsRoute) || isModelWrite || (isBacklightRoute && req.method === 'POST'))
+
+      if (modelRoute) {
+        if (!['GET', 'POST', 'DELETE'].includes(req.method)) return json(405, { error: 'Methode nicht erlaubt.' })
+      } else if (isBacklightRoute) {
+        if (!['GET', 'POST'].includes(req.method)) return json(405, { error: 'Methode nicht erlaubt.' })
+      } else if (!isSettingsGet && req.method !== (write ? 'POST' : 'GET')) {
+        return json(405, { error: 'Methode nicht erlaubt.' })
+      }
+
+      const binaryWriteAllowed = allowedTypes => {
+        if (
+          !isOriginWriteAllowed(req, store.getEffectiveAllowedOrigins(), { allowLanOrigins: store.isLanOriginAllowed() }) ||
+          req.headers?.['x-cockpit-request'] !== '1'
+        ) {
+          return false
+        }
+        if (req.method === 'DELETE') return true
+        const ct = parseContentTypeMime(req.headers?.['content-type'])
+        return !ct || allowedTypes.includes(ct)
+      }
+
+      if (
+        write &&
+        !(isModelWrite
+          ? binaryWriteAllowed(['model/gltf-binary', 'application/octet-stream'])
+          : sameOriginRequest(req, store.getEffectiveAllowedOrigins(), { allowLanOrigins: store.isLanOriginAllowed() }))
+      ) {
+        return json(403, { error: 'Befehle sind nur aus dieser lokalen Oberfläche erlaubt.' })
+      }
+
+      ;(async () => {
+        try {
+          if (isBacklightRoute) {
+            if (isBacklightGet) {
+              return json(200, await backlight.getState())
+            }
+            const payload = await readJsonCoord(req, 2048)
+            const nextState = await backlight.setState({
+              brightness: payload?.brightness,
+              power: payload?.power,
+            })
+            return json(200, nextState)
+          }
+
+          if (modelRoute) {
+            const [, printerId, slot] = modelRoute
+            if (req.method === 'GET') {
+              const item = await modelStore.readModel(printerId, slot)
+              if (!item) return json(404, { error: 'Kein 3D-Modell für diesen Slot vorhanden.' })
+              res.setHeader('Cache-Control', 'private, no-cache')
+              res.setHeader('ETag', item.meta.etag)
+              res.setHeader('X-Content-Type-Options', 'nosniff')
+              if (req.headers?.['if-none-match'] && req.headers['if-none-match'] === item.meta.etag) {
+                res.statusCode = 304
+                res.end()
+                return
+              }
+              res.statusCode = 200
+              res.setHeader('Content-Type', 'model/gltf-binary')
+              res.setHeader('Content-Length', String(item.buffer.byteLength))
+              res.end(item.buffer)
+              return
+            }
+            if (req.method === 'DELETE') {
+              await modelStore.deleteModel(printerId, slot)
+              const enriched = enrichPublicSettings(store.getPublicSettings(buildRuntimeMeta(req)))
+              broadcastModelsSettings()
+              return json(200, { ok: true, printerId, slot, settings: enriched })
+            }
+            const exists = Boolean(lookupProfile(printerId))
+            if (!exists) {
+              throw new ControlError('Druckerprofil nicht gefunden. Bitte Profil zuerst speichern.', 404)
+            }
+            const buffer = await readRawBodyCoord(req, MAX_MODEL_BYTES)
+            const rawFilenameHeader = String(req.headers?.['x-model-filename'] ?? parsedUrl.searchParams.get('filename') ?? '')
+            let decodedFilename = rawFilenameHeader
+            try {
+              decodedFilename = decodeURIComponent(rawFilenameHeader)
+            } catch {
+              // Keep raw filename when not percent-encoded.
+            }
+            let meta
+            try {
+              meta = await modelStore.saveModel(printerId, slot, buffer, decodedFilename)
+            } catch (err) {
+              throw new ControlError(err.message || 'Ungültige GLB-Datei.', 400)
+            }
+            const enriched = enrichPublicSettings(store.getPublicSettings(buildRuntimeMeta(req)))
+            broadcastModelsSettings()
+            return json(200, { ok: true, printerId, slot, meta, settings: enriched })
+          }
+
+          if (isSettingsGet) {
+            return json(200, enrichPublicSettings(store.getPublicSettings(buildRuntimeMeta(req))))
+          }
+          if (settingsSub === 'test') {
+            const payload = await readJsonCoord(req, 4096)
+            return json(200, await probeMoonrakerConnection(payload?.url))
+          }
+          if (settingsSub === 'switch') {
+            const payload = await readJsonCoord(req, 4096)
+            const nextId = String(payload?.printerId ?? '').trim().toLowerCase()
+            const currentActive = getDefaultActive()
+            const targetProfile = lookupProfile(nextId)
+            if (!targetProfile) throw new ControlError('Druckerprofil wurde nicht gefunden.', 404)
+            if (targetProfile.id !== currentActive.id || targetProfile.url !== currentActive.url) {
+              assertNoActiveJobForIds([currentActive.id])
+            }
+            const change = await store.switchPrinter(nextId)
+            applyCoordinatorSettingsChange(change)
+            return json(200, {
+              ...enrichPublicSettings(store.getPublicSettings(buildRuntimeMeta(req))),
+              activePrinterChanged: change.activePrinterChanged,
+              printerUrlChanged: change.printerUrlChanged,
+            })
+          }
+
+          // POST /api/settings
+          const payload = await readJsonCoord(req, 64_000)
+          let validated
+          try {
+            validated = validateSettingsPayload(payload)
+          } catch (err) {
+            throw new ControlError(err.message, 400)
+          }
+
+          if (!isLoopbackOrigin(req) && payload?.confirmSelfLockout !== true) {
+            const publicCurrent = store.getPublicSettings()
+            const nextAllowed = Array.from(
+              new Set([...publicCurrent.network.envAllowedOrigins, ...validated.network.allowedOrigins]),
+            )
+            const nextAllowLan = publicCurrent.network.envAllowLanOrigins || validated.network.allowLanOrigins
+            if (!isOriginWriteAllowed(req, nextAllowed, { allowLanOrigins: nextAllowLan })) {
+              const lockoutError = new ControlError(
+                'Diese Netzwerkeinstellungen würden deinem aktuellen Browser den Schreibzugriff entziehen. Bitte bestätigen, wenn das gewollt ist.',
+                400,
+              )
+              lockoutError.code = 'SELF_LOCKOUT'
+              throw lockoutError
+            }
+          }
+
+          const currentSnapshot = store.getSettings()
+          const prevById = new Map(currentSnapshot.printers.map(p => [p.id, p]))
+          const nextById = new Map(validated.printers.map(p => [p.id, p]))
+          const removedIds = currentSnapshot.printers.filter(p => !nextById.has(p.id)).map(p => p.id)
+          const urlChangedIds = validated.printers
+            .filter(p => prevById.has(p.id) && prevById.get(p.id).url !== p.url)
+            .map(p => p.id)
+          const currentActive = getDefaultActive()
+          const nextActive = validated.printers.find(p => p.id === validated.activePrinterId) ?? validated.printers[0]
+          const affectedIds = new Set([...removedIds, ...urlChangedIds])
+          if (nextActive.id !== currentActive.id || nextActive.url !== currentActive.url) {
+            affectedIds.add(currentActive.id)
+          }
+          if (affectedIds.size > 0) {
+            assertNoActiveJobForIds(affectedIds)
+          }
+
+          const change = await store.saveSettings(validated)
+          for (const removedId of removedIds) {
+            await modelStore.removePrinter(removedId).catch(() => {})
+          }
+          applyCoordinatorSettingsChange(change)
+          return json(200, {
+            ...enrichPublicSettings(store.getPublicSettings(buildRuntimeMeta(req))),
+            activePrinterChanged: change.activePrinterChanged,
+            printerUrlChanged: change.printerUrlChanged,
+          })
+        } catch (error) {
+          const errPayload = { error: error.message || 'Verbindung zum Drucker fehlgeschlagen.' }
+          if (error.code) errPayload.code = error.code
+          json(error.status ?? 502, errPayload)
+        }
+      })()
+    }
+
+    return {
+      printerMiddleware: rootMiddleware,
+      control: (input, options) => getActiveEngine().control(input, options),
+      getControlState: () => getActiveEngine().getControlState(),
+      closeLiveFeed: () => {
+        for (const entry of engines.values()) entry.runtime.closeLiveFeed()
+        engines.clear()
+      },
+      notifySettingsChange: applyCoordinatorSettingsChange,
+      _getEngineCount: () => engines.size,
+    }
+  }
+
+  // Single-printer engine (always pinned to one physical printerId; fails closed if deleted!)
+  const getActive = () => {
+    const found = store.getPrinterRef
+      ? store.getPrinterRef(pinnedPrinterId)
+      : store.getSettings().printers.find(p => p.id === pinnedPrinterId)
+    if (!found) {
+      throw new ControlError('Druckerprofil wurde entfernt.', 404)
+    }
+    return found
   }
   const activeUrl = () => getActive().url
-  const scopedRuntimes = pinnedPrinterId ? null : new Map()
-
-  function getScopedRuntime(printerId) {
-    if (!scopedRuntimes) return null
-    const id = String(printerId ?? '').trim().toLowerCase()
-    if (!id) return null
-    const profile = store.getSettings().printers.find(p => p.id === id)
-    if (!profile) return null
-    let entry = scopedRuntimes.get(id)
-    if (entry && entry.url !== profile.url) {
-      entry.runtime.closeLiveFeed()
-      scopedRuntimes.delete(id)
-      entry = null
-    }
-    if (!entry) {
-      entry = {
-        url: profile.url,
-        runtime: createPrinterRuntime({ store, modelStore, fetchImpl, pinnedPrinterId: id }),
-      }
-      scopedRuntimes.set(id, entry)
-    }
-    return entry.runtime
-  }
+  const scopedRuntimes = null
+  const getScopedRuntime = () => null
 
   function enrichPublicSettings(publicSettings) {
     if (!publicSettings || typeof publicSettings !== 'object') return publicSettings
@@ -189,6 +753,8 @@ export function createPrinterRuntime({
   let jobSequence = 0
   let activeUpdateJob = null
   let runtimeEpoch = 0
+  let promptActionInFlight = false
+  let sideActionTail = Promise.resolve()
   const releaseNotesCache = new Map()
 
   function resolveCameraTarget(id) {
@@ -744,20 +1310,22 @@ async function control(input, options = {}) {
     'output_pin',
     'temperature_fan',
     'filament_sensor',
-    'heaters_off',
-    'console',
   ])
 
   if (isPromptAction && !uncertainForActive) {
+    const epoch = runtimeEpoch
     if (input.dismiss === true) {
-      await executeGcodeScript({
+      live.clearPrompt()
+      executeGcodeScript({
         printer: targetPrinterUrl,
         script: 'RESPOND TYPE=command MSG="action:prompt_end"',
-        timeoutMs: 15_000,
+        timeoutMs: 8_000,
         WebSocketImpl,
       }).catch(() => {})
-      live.clearPrompt()
       return { message: 'Dialog geschlossen.' }
+    }
+    if (promptActionInFlight) {
+      throw new ControlError('Eine Dialog-Aktion wird bereits ausgeführt.', 409)
     }
     const activePrompt = live.getActivePrompt()
     if (!activePrompt?.open) {
@@ -774,20 +1342,28 @@ async function control(input, options = {}) {
     if (!matched || !gcode || gcode.length > 500 || /[\r\n\x00-\x1f\x7f]/.test(gcode)) {
       throw new ControlError('Ungültige Dialog-Aktion.', 400)
     }
-    live.emitConsole({ time: Date.now() / 1000, type: 'command', message: gcode })
-    await executeGcodeScript({
-      printer: targetPrinterUrl,
-      script: gcode,
-      timeoutMs: 60_000,
-      WebSocketImpl,
-    })
-    const message = `${matched.label}: ausgeführt.`
-    lastResult = { id: ++jobSequence, ok: true, label: matched.label, message, at: new Date().toISOString() }
-    live.notify()
-    return { message }
+    promptActionInFlight = true
+    try {
+      live.emitConsole({ time: Date.now() / 1000, type: 'command', message: gcode })
+      await executeGcodeScript({
+        printer: targetPrinterUrl,
+        script: gcode,
+        timeoutMs: 60_000,
+        WebSocketImpl,
+      })
+      const message = `${matched.label}: ausgeführt.`
+      if (epoch === runtimeEpoch) {
+        lastResult = { id: ++jobSequence, ok: true, label: matched.label, message, at: new Date().toISOString() }
+        live.notify()
+      }
+      return { message }
+    } finally {
+      promptActionInFlight = false
+    }
   }
 
   if (isBatchAbort && !uncertainForActive) {
+    const epoch = runtimeEpoch
     const raw = await query(true)
     const abortCmd = commandFor(input, raw)
     await executeGcodeScript({
@@ -797,33 +1373,45 @@ async function control(input, options = {}) {
       WebSocketImpl,
     })
     const message = successMessageFor(input.action, abortCmd.label)
-    lastResult = {
-      id: ++jobSequence,
-      ok: true,
-      label: abortCmd.label,
-      message,
-      at: new Date().toISOString(),
+    if (epoch === runtimeEpoch) {
+      lastResult = {
+        id: ++jobSequence,
+        ok: true,
+        label: abortCmd.label,
+        message,
+        at: new Date().toISOString(),
+      }
+      live.notify()
     }
-    live.notify()
     return { message }
   }
 
   if (currentJob && !uncertainForActive && NON_BLOCKING_ACTIONS.has(input.action)) {
-    const raw = await query(true)
-    const sideCmd = commandFor(input, raw)
-    if (input.action === 'console') {
-      live.emitConsole({ time: Date.now() / 1000, type: 'command', message: sideCmd.body.script })
+    const epoch = runtimeEpoch
+    const runSide = async () => {
+      if (epoch !== runtimeEpoch) {
+        throw new ControlError('Der Drucker wurde während des Befehls gewechselt.', 409)
+      }
+      const raw = await query(!configCache)
+      const sideCmd = commandFor(input, raw)
+      await executeGcodeScript({
+        printer: targetPrinterUrl,
+        script: sideCmd.body.script,
+        timeoutMs: sideCmd.timeoutMs ?? 30_000,
+        WebSocketImpl,
+      })
+      const message = successMessageFor(input.action, sideCmd.label)
+      if (epoch === runtimeEpoch) {
+        if (!lastResult || lastResult.ok) {
+          lastResult = { id: ++jobSequence, ok: true, label: sideCmd.label, message, at: new Date().toISOString() }
+        }
+        live.notify()
+      }
+      return { message }
     }
-    await executeGcodeScript({
-      printer: targetPrinterUrl,
-      script: sideCmd.body.script,
-      timeoutMs: sideCmd.timeoutMs ?? 60_000,
-      WebSocketImpl,
-    })
-    const message = successMessageFor(input.action, sideCmd.label)
-    lastResult = { id: ++jobSequence, ok: true, label: sideCmd.label, message, at: new Date().toISOString() }
-    live.notify()
-    return { message }
+    const chained = sideActionTail.then(runSide, runSide)
+    sideActionTail = chained.catch(() => {})
+    return chained
   }
 
   if ((currentJob || uncertainForActive) && !isStop) {
@@ -1041,26 +1629,37 @@ function streamCamera(id, res) {
 }
 
 function streamGcodeDownload(relPath, res) {
-  const baseName = relPath.split('/').pop() || 'file.gcode'
-  const safeName = baseName.replace(/["\\\r\n]/g, '_')
+  const disposition = formatAttachmentHeader(relPath)
   const upstream = requestStream(`${activeUrl()}/server/files/gcodes/${encodeMoonrakerPath(relPath)}`, response => {
-    if (response.statusCode !== 200) {
+    try {
+      if (response.statusCode !== 200) {
+        response.destroy()
+        res.statusCode = response.statusCode === 404 ? 404 : 502
+        res.setHeader('Content-Type', 'application/json')
+        res.end(JSON.stringify({ error: 'G-Code-Datei nicht verfügbar.' }))
+        return
+      }
+      res.statusCode = 200
+      res.setHeader('Content-Type', 'application/octet-stream')
+      res.setHeader('Content-Disposition', disposition)
+      res.setHeader('X-Content-Type-Options', 'nosniff')
+      if (response.headers['content-length']) {
+        res.setHeader('Content-Length', response.headers['content-length'])
+      }
+      res.flushHeaders?.()
+      response.pipe(res)
+      response.on('error', () => res.destroy())
+      response.on('aborted', () => res.destroy())
+    } catch {
       response.destroy()
-      res.statusCode = response.statusCode === 404 ? 404 : 502
-      res.setHeader('Content-Type', 'application/json')
-      res.end(JSON.stringify({ error: 'G-Code-Datei nicht verfügbar.' }))
-      return
+      if (!res.headersSent) {
+        res.statusCode = 500
+        res.setHeader('Content-Type', 'application/json')
+        res.end(JSON.stringify({ error: 'G-Code-Download fehlgeschlagen.' }))
+      } else {
+        res.destroy()
+      }
     }
-    res.statusCode = 200
-    res.setHeader('Content-Type', 'application/octet-stream')
-    res.setHeader('Content-Disposition', `attachment; filename="${safeName}"`)
-    if (response.headers['content-length']) {
-      res.setHeader('Content-Length', response.headers['content-length'])
-    }
-    res.flushHeaders?.()
-    response.pipe(res)
-    response.on('error', () => res.destroy())
-    response.on('aborted', () => res.destroy())
   })
   upstream.setTimeout(60_000, () => upstream.destroy(new Error('G-Code-Download unterbrochen')))
   upstream.on('error', () => {
@@ -1076,24 +1675,37 @@ function streamGcodeDownload(relPath, res) {
 }
 
 function streamLogDownload(relPath, res) {
+  const disposition = formatAttachmentHeader(relPath)
   const upstream = requestStream(`${activeUrl()}/server/files/logs/${encodeMoonrakerPath(relPath)}`, response => {
-    if (response.statusCode !== 200) {
+    try {
+      if (response.statusCode !== 200) {
+        response.destroy()
+        res.statusCode = response.statusCode === 404 ? 404 : 502
+        res.setHeader('Content-Type', 'application/json')
+        res.end(JSON.stringify({ error: 'Logdatei nicht verfügbar.' }))
+        return
+      }
+      res.statusCode = 200
+      res.setHeader('Content-Type', 'text/plain; charset=utf-8')
+      res.setHeader('Content-Disposition', disposition)
+      res.setHeader('X-Content-Type-Options', 'nosniff')
+      if (response.headers['content-length']) {
+        res.setHeader('Content-Length', response.headers['content-length'])
+      }
+      res.flushHeaders?.()
+      response.pipe(res)
+      response.on('error', () => res.destroy())
+      response.on('aborted', () => res.destroy())
+    } catch {
       response.destroy()
-      res.statusCode = response.statusCode === 404 ? 404 : 502
-      res.setHeader('Content-Type', 'application/json')
-      res.end(JSON.stringify({ error: 'Logdatei nicht verfügbar.' }))
-      return
+      if (!res.headersSent) {
+        res.statusCode = 500
+        res.setHeader('Content-Type', 'application/json')
+        res.end(JSON.stringify({ error: 'Log-Download fehlgeschlagen.' }))
+      } else {
+        res.destroy()
+      }
     }
-    res.statusCode = 200
-    res.setHeader('Content-Type', 'text/plain; charset=utf-8')
-    res.setHeader('Content-Disposition', `attachment; filename="${relPath}"`)
-    if (response.headers['content-length']) {
-      res.setHeader('Content-Length', response.headers['content-length'])
-    }
-    res.flushHeaders?.()
-    response.pipe(res)
-    response.on('error', () => res.destroy())
-    response.on('aborted', () => res.destroy())
   })
   upstream.setTimeout(30_000, () => upstream.destroy(new Error('Log-Download unterbrochen')))
   upstream.on('error', () => {
@@ -1106,6 +1718,41 @@ function streamLogDownload(relPath, res) {
     }
   })
   res.on('close', () => upstream.destroy())
+}
+
+async function assertReadyToStartPrint() {
+  const activePrinterId = getActive().id
+  if (currentJob || uncertainJobsByPrinter.get(activePrinterId)) {
+    throw new ControlError('Ein Befehl läuft noch oder sein Ergebnis ist ungeklärt.', 409)
+  }
+  const raw = await query(false)
+  if (raw.webhooks?.state !== 'ready') {
+    throw new ControlError('Klipper ist nicht bereit.', 409)
+  }
+  const printState = raw.print_stats?.state
+  if (['printing', 'paused'].includes(printState)) {
+    throw new ControlError('Ein Druck läuft bereits oder ist pausiert.', 409)
+  }
+  if (raw.idle_timeout?.state === 'Printing') {
+    throw new ControlError('Der Drucker führt bereits eine Bewegung oder einen Befehl aus.', 409)
+  }
+  if (raw['gcode_macro LOAD_WATCH']?.active === 1) {
+    throw new ControlError('Einlegehilfe ist scharf. Zuerst mit Fertig beenden.', 409)
+  }
+  const tc = raw.toolchanger
+  if (tc) {
+    if (tc.status === 'error') {
+      throw new ControlError('Toolchanger ist im Fehlerzustand. Zuerst initialisieren oder Fehler beheben.', 409)
+    }
+    const tcCount = detectToolCount(raw)
+    const detectedCount = Array.from({ length: tcCount }, (_, id) => raw[`tool T${id}`]?.detect_state === 1).filter(Boolean).length
+    if (detectedCount > 1) {
+      throw new ControlError('Mehrere Werkzeuge melden eine Verbindung. Erkennung prüfen.', 409)
+    }
+    if (tc.has_detection && tc.tool_number !== tc.detected_tool_number) {
+      throw new ControlError('Werkzeugerkennung stimmt nicht mit dem aktiven Werkzeug überein.', 409)
+    }
+  }
 }
 
 async function probeMachineWriteGuard(allowUncertainRecovery = false) {
@@ -1185,8 +1832,16 @@ async function executeRestartTarget(spec) {
   }
 }
 
-function printerMiddleware(req, res, next) {
-  const parsedUrl = new URL(req.url, 'http://localhost')
+function printerMiddleware(req, res, next, { unpinned = false } = {}) {
+  let parsedUrl
+  try {
+    parsedUrl = new URL(req.url ?? '/', 'http://localhost')
+  } catch {
+    res.statusCode = 400
+    res.setHeader('Content-Type', 'application/json')
+    res.end(JSON.stringify({ error: 'Ungültige Anfrage-URL.' }))
+    return
+  }
   const path = parsedUrl.pathname
   if (!path.startsWith('/api/')) return next()
   res.setHeader('Cache-Control', 'no-store')
@@ -1326,7 +1981,7 @@ function printerMiddleware(req, res, next) {
   ) {
     return json(403, { error: 'Befehle sind nur aus dieser lokalen Oberfläche erlaubt.' })
   }
-  if (path === '/api/events') return live.handle(req, res)
+  if (path === '/api/events') return live.handle(req, res, { unpinned })
   if (camera?.[2] === 'stream') return streamCamera(camera[1], res)
   if (printSub === 'download') {
     const filename = validateGcodeFilename(parsedUrl.searchParams.get('filename'))
@@ -1575,12 +2230,13 @@ function printerMiddleware(req, res, next) {
           const response = await fetchUpstream(`${printer}/server/files/config/${encodeMoonrakerPath(imgPath)}`, {
             signal: AbortSignal.timeout(8000),
           })
-          if (!response.ok || !response.headers.get('content-type')?.startsWith('image/png')) {
+          if (!response.ok || parseContentTypeMime(response.headers.get('content-type')) !== 'image/png') {
             throw new Error('ShakeTune-Diagramm nicht verfügbar.')
           }
-          const bytes = Buffer.from(await response.arrayBuffer())
-          if (bytes.length > 8 * 1024 * 1024) throw new Error('Diagramm zu groß.')
+          const bytes = await readResponseBytesCapped(response, 8 * 1024 * 1024, 'Diagramm zu groß.')
           res.setHeader('Content-Type', 'image/png')
+          res.setHeader('X-Content-Type-Options', 'nosniff')
+          res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox")
           res.setHeader('Cache-Control', 'private, max-age=3600')
           res.end(bytes)
           return
@@ -1656,10 +2312,11 @@ function printerMiddleware(req, res, next) {
           if (!fileRes.ok) {
             throw new ControlError('Konfigurationsdatei nicht gefunden.', fileRes.status === 404 ? 404 : 502)
           }
-          const bytes = Buffer.from(await fileRes.arrayBuffer())
-          if (bytes.length > MAX_CONFIG_BYTES) {
-            throw new ControlError('Konfigurationsdatei überschreitet das Limit von 512 KB.', 413)
-          }
+          const bytes = await readResponseBytesCapped(
+            fileRes,
+            MAX_CONFIG_BYTES,
+            'Konfigurationsdatei überschreitet das Limit von 512 KB.',
+          )
           if (bytes.includes(0)) {
             throw new ControlError('Binärdatei kann nicht im Texteditor geöffnet werden.', 400)
           }
@@ -2062,8 +2719,8 @@ function printerMiddleware(req, res, next) {
           if (!response.ok && response.status !== 206) {
             throw new ControlError('Logdatei nicht verfügbar.', response.status === 404 ? 404 : 502)
           }
-          const buf = Buffer.from(await response.arrayBuffer())
-          let totalBytes = buf.length
+          const { buf, streamedTotal } = await readResponseTailBytes(response, LOG_TAIL_BYTES)
+          let totalBytes = streamedTotal
           const contentRange = response.headers.get('content-range')
           const match = contentRange?.match(/\/(\d+)$/)
           if (match) totalBytes = Number(match[1])
@@ -2140,6 +2797,7 @@ function printerMiddleware(req, res, next) {
       if (printRoute) {
         const sub = printRoute[1]
         if (sub === 'files') {
+          const epoch = runtimeEpoch
           const currentDir = validateGcodeDir(parsedUrl.searchParams.get('dir') ?? '')
           if (currentDir === null) throw new ControlError('Ungültiger Ordnerpfad.', 400)
           const dirParam = currentDir ? `gcodes/${currentDir}` : 'gcodes'
@@ -2157,8 +2815,10 @@ function printerMiddleware(req, res, next) {
             validateGcodeFilename(item?.path),
           )
           const existingSet = new Set(validRaw.map(item => item.path))
-          gcodeFileSetCache = existingSet
-          gcodeFileSetAt = Date.now()
+          if (epoch === runtimeEpoch) {
+            gcodeFileSetCache = existingSet
+            gcodeFileSetAt = Date.now()
+          }
 
           const metaByPath = new Map()
           const dirs = []
@@ -2350,7 +3010,7 @@ function printerMiddleware(req, res, next) {
           if (cleanDir) form.append('path', cleanDir)
           const wantPrint = req.headers['x-gcode-print'] === '1' || parsedUrl.searchParams.get('print') === '1'
           if (wantPrint) {
-            await probeMachineWriteGuard(false)
+            await assertReadyToStartPrint()
             form.append('print', 'true')
           }
 
@@ -2455,6 +3115,7 @@ function printerMiddleware(req, res, next) {
               signal: AbortSignal.timeout(7000),
             })
           } else if (action === 'start') {
+            await assertReadyToStartPrint()
             qRes = await fetchUpstream(`${printer}/server/job_queue/start`, {
               method: 'POST',
               signal: AbortSignal.timeout(7000),
@@ -2500,12 +3161,14 @@ function printerMiddleware(req, res, next) {
           const response = await fetchUpstream(`${printer}/server/files/gcodes/${encoded}`, {
             signal: AbortSignal.timeout(6000),
           })
-          if (!response.ok || !response.headers.get('content-type')?.startsWith('image/')) {
+          const mime = parseContentTypeMime(response.headers.get('content-type'))
+          if (!response.ok || !ALLOWED_RASTER_IMAGE_TYPES.has(mime)) {
             throw new Error('Kein Vorschaubild verfügbar.')
           }
-          const bytes = Buffer.from(await response.arrayBuffer())
-          if (bytes.length > 4 * 1024 * 1024) throw new Error('Vorschaubild zu groß.')
-          res.setHeader('Content-Type', response.headers.get('content-type'))
+          const bytes = await readResponseBytesCapped(response, 4 * 1024 * 1024, 'Vorschaubild zu groß.')
+          res.setHeader('Content-Type', mime)
+          res.setHeader('X-Content-Type-Options', 'nosniff')
+          res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox")
           res.setHeader('Cache-Control', 'private, max-age=3600')
           res.end(bytes)
           return
@@ -2665,12 +3328,14 @@ function printerMiddleware(req, res, next) {
         throw new ControlError('Kein Snapshot-Endpunkt konfiguriert.', 404)
       }
       const response = await fetchUpstream(target.snapshotUrl, { signal: AbortSignal.timeout(5000) })
-      if (!response.ok || !response.headers.get('content-type')?.startsWith('image/')) {
+      const mime = parseContentTypeMime(response.headers.get('content-type'))
+      if (!response.ok || !ALLOWED_RASTER_IMAGE_TYPES.has(mime)) {
         throw new Error('Kein Kamerabild verfügbar')
       }
-      const bytes = Buffer.from(await response.arrayBuffer())
-      if (bytes.length > 12 * 1024 * 1024) throw new Error('Kamerabild zu groß')
-      res.setHeader('Content-Type', response.headers.get('content-type'))
+      const bytes = await readResponseBytesCapped(response, 12 * 1024 * 1024, 'Kamerabild zu groß')
+      res.setHeader('Content-Type', mime)
+      res.setHeader('X-Content-Type-Options', 'nosniff')
+      res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox")
       res.end(bytes)
     } catch (error) {
       const payload = { error: error.message || 'Verbindung zum Drucker fehlgeschlagen.' }
@@ -2681,7 +3346,28 @@ function printerMiddleware(req, res, next) {
   })()
 }
 
-  return { printerMiddleware, control, getControlState, closeLiveFeed, notifySettingsChange: applyRuntimeSettingsChange }
+  return {
+    printerMiddleware,
+    control,
+    getControlState,
+    closeLiveFeed,
+    assertNoActiveJobForSwitch,
+    notifySettingsChange: applyRuntimeSettingsChange,
+    emitSettingsEvent: payload => live.emitSettings(payload),
+    hasActiveWork: () =>
+      live.hasClients() ||
+      Boolean(currentJob) ||
+      Boolean(activeUpdateJob?.running) ||
+      uncertainJobsByPrinter.size > 0,
+    detachUnpinnedSseClients: () => live.detachUnpinnedClients(),
+    attachUnpinnedSseClients: list => {
+      if (!Array.isArray(list) || !list.length) return
+      live.emitOfflineTo(list)
+      for (const [res, meta] of list) {
+        live.attachClient(res, meta)
+      }
+    },
+  }
 }
 
 const defaultRuntime = createPrinterRuntime()

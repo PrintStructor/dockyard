@@ -17,13 +17,14 @@ import {
   Loader2,
   Save,
   ChevronDown,
+  Layers,
 } from '@lucide/vue'
-import { t, language, setLanguage, setDocumentTitle } from '../i18n.mjs'
+import { t, language, locale, setLanguage, setDocumentTitle } from '../i18n.mjs'
 import { computePrinterTheme, themeStyleVars } from '../theme-accent.mjs'
 import { auxActionReason } from '../aux-action-state.mjs'
 import { usePrinter } from '../usePrinter.js'
 import { useControls } from '../useControls.js'
-import { useSettings } from '../useSettings.js'
+import { usePrinterProfiles } from '../usePrinterProfiles.js'
 import PromptDialog from '../components/PromptDialog.vue'
 import TouchHome from './TouchHome.vue'
 import TouchHeat from './TouchHeat.vue'
@@ -37,7 +38,7 @@ import { resolveTouchConfig, withPrinterParam, buildDesktopExitUrl } from './tou
 const touchConfig = resolveTouchConfig(typeof globalThis.location !== 'undefined' ? globalThis.location.search : '')
 if (touchConfig.lang) setLanguage(touchConfig.lang)
 
-const settingsStore = useSettings()
+const profilesStore = usePrinterProfiles()
 const activePrinterOverride = ref(touchConfig.printerId || '')
 const scopedPrinterId = computed(() => activePrinterOverride.value || '')
 
@@ -48,17 +49,62 @@ const printerPickerOpen = ref(false)
 const localToast = ref(null)
 let localToastTimer = null
 
-const { status, connection, updating, refresh, resetForPrinterSwitch } = usePrinter({
+// Backlight & Night-Dim state
+const backlightState = ref({ available: false, writable: false, brightness: null, power: null })
+const nightDim = ref(false)
+
+async function loadBacklight() {
+  try {
+    const res = await fetch('/api/system/backlight', { signal: AbortSignal.timeout(4000) })
+    if (!res.ok) return
+    const data = await res.json().catch(() => null)
+    if (data && typeof data === 'object') backlightState.value = data
+  } catch {
+    // Backlight sysfs is optional (e.g. non-Pi hosts).
+  }
+}
+
+async function applyBacklight(patch) {
+  if (!backlightState.value?.available || !backlightState.value?.writable) return
+  try {
+    const res = await fetch('/api/system/backlight', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Cockpit-Request': '1' },
+      body: JSON.stringify(patch),
+      signal: AbortSignal.timeout(4000),
+    })
+    if (!res.ok) return
+    const data = await res.json().catch(() => null)
+    if (data && typeof data === 'object') backlightState.value = data
+  } catch {
+    // Non-fatal; software dim still applies.
+  }
+}
+
+function toggleNightDim() {
+  nightDim.value = !nightDim.value
+  if (backlightState.value?.available && backlightState.value?.writable) {
+    applyBacklight({ brightness: nightDim.value ? 15 : 85, power: 'on' })
+  }
+}
+
+const { status, connection, refresh, resetForPrinterSwitch } = usePrinter({
   printerId: scopedPrinterId,
   lite: true,
+  onReconnect: () => {
+    if (!profilesStore.settings.value) profilesStore.loadSettings()
+    loadPresets()
+  },
   onSettings: payload => {
     if (!payload || typeof payload !== 'object') return
-    settingsStore.applyRemoteSettings(payload)
-    // Only reset when NOT pinned to a specific printer and the global active printer changed
-    if (!activePrinterOverride.value && (payload.activePrinterChanged || payload.printerUrlChanged)) {
+    profilesStore.applyRemoteSettings(payload)
+    // Reset when unpinned printer switched OR when even a pinned printer's URL changed
+    const shouldReset =
+      payload.printerUrlChanged || (!activePrinterOverride.value && payload.activePrinterChanged)
+    if (shouldReset) {
       activePrompt.value = null
       clearFeedback()
-      resetForPrinterSwitch()
+      resetForPrinterSwitch({ reconnectSse: Boolean(payload.printerUrlChanged) })
       loadPresets()
     }
   },
@@ -78,15 +124,16 @@ watch(
 )
 
 const online = computed(() => connection.value === 'online')
-const canWrite = computed(() => settingsStore.runtime.value?.canWrite !== false)
+const printersList = computed(() => profilesStore.settings.value?.printers ?? [])
+const canWrite = computed(() => profilesStore.settings.value?.runtime?.canWrite !== false)
 
 const currentPrinterProfile = computed(() => {
-  const list = settingsStore.printers.value ?? []
+  const list = printersList.value
   if (activePrinterOverride.value) {
     const found = list.find(p => p.id === activePrinterOverride.value)
     if (found) return found
   }
-  return settingsStore.activePrinter.value ?? list[0] ?? null
+  return profilesStore.settings.value?.activePrinter ?? list[0] ?? null
 })
 
 const printerName = computed(
@@ -171,6 +218,7 @@ const numpad = ref({
   min: 0,
   max: 300,
   allowDecimal: false,
+  confirmPresets: false,
   presets: [],
   onConfirm: null,
 })
@@ -179,11 +227,12 @@ function openNumpad(cfg) {
   numpad.value = {
     open: true,
     title: cfg.title || '',
-    unit: cfg.unit || '°C',
+    unit: cfg.unit ?? '°C',
     initialValue: cfg.initialValue ?? '',
     min: cfg.min ?? 0,
     max: cfg.max ?? 300,
     allowDecimal: Boolean(cfg.allowDecimal),
+    confirmPresets: Boolean(cfg.confirmPresets),
     presets: Array.isArray(cfg.presets) ? cfg.presets : [],
     onConfirm: typeof cfg.onConfirm === 'function' ? cfg.onConfirm : null,
   }
@@ -206,15 +255,82 @@ const klipperNeedsRecovery = computed(
 const showToolchangerError = computed(
   () => online.value && status.value?.isToolchanger && status.value?.toolchangerState === 'error',
 )
+const showToolchangerWarning = computed(
+  () =>
+    online.value &&
+    status.value?.isToolchanger &&
+    !showToolchangerError.value &&
+    (status.value?.detectionConflict ||
+      status.value?.detectionMismatch ||
+      status.value?.toolchangerState === 'uninitialized'),
+)
+
 const tcRecoverReason = computed(() => auxActionReason(status.value, 'initialize_recover', online.value, pending.value))
+const tcInitReason = computed(() => auxActionReason(status.value, 'initialize', online.value, pending.value))
 const confirmTcRecover = ref(false)
+const confirmTcInit = ref(false)
 const confirmRestart = ref('')
 const restarting = ref(false)
 const recoveryChecked = ref(false)
+const recoveryPowerDevices = ref([])
 let safetyTimer = null
+
+async function loadRecoveryPowerDevices() {
+  try {
+    const res = await fetch(withPrinterParam('/api/system/power', scopedPrinterId.value), {
+      signal: AbortSignal.timeout(4000),
+    })
+    if (!res.ok) return
+    const data = await res.json().catch(() => null)
+    recoveryPowerDevices.value = data?.available && Array.isArray(data.devices) ? data.devices : []
+  } catch {
+    recoveryPowerDevices.value = []
+  }
+}
+
+watch(klipperNeedsRecovery, needs => {
+  if (needs) {
+    activePrompt.value = null
+    closeNumpad()
+    loadRecoveryPowerDevices()
+  }
+})
+
+async function toggleRecoveryPower(dev) {
+  if (!canWrite.value || restarting.value) return
+  const key = `pwr:${dev.device}`
+  if (confirmRestart.value !== key) {
+    armSafetyConfirm(() => {
+      confirmRestart.value = key
+    })
+    return
+  }
+  resetSafetyConfirms()
+  restarting.value = true
+  try {
+    const headers = { 'Content-Type': 'application/json', 'X-Cockpit-Request': '1' }
+    if (scopedPrinterId.value) headers['X-Dockyard-Printer'] = scopedPrinterId.value
+    const res = await fetch(withPrinterParam('/api/system/power', scopedPrinterId.value), {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ device: dev.device, action: dev.status === 'on' ? 'off' : 'on' }),
+      signal: AbortSignal.timeout(10_000),
+    })
+    const data = await res.json().catch(() => ({}))
+    if (!res.ok) throw new Error(data.error || 'Schalten fehlgeschlagen.')
+    showLocalToast({ ok: true, message: data.message || `${dev.device} geschaltet.` })
+    loadRecoveryPowerDevices()
+    refresh()
+  } catch (err) {
+    showLocalToast({ ok: false, message: err.message || 'Schalten fehlgeschlagen.' })
+  } finally {
+    restarting.value = false
+  }
+}
 
 function resetSafetyConfirms() {
   confirmTcRecover.value = false
+  confirmTcInit.value = false
   confirmRestart.value = ''
   clearTimeout(safetyTimer)
   safetyTimer = null
@@ -268,6 +384,18 @@ async function handleTcRecover() {
   await send({ action: 'initialize_recover' })
 }
 
+async function handleTcInit() {
+  if (tcInitReason.value) return
+  if (!confirmTcInit.value) {
+    armSafetyConfirm(() => {
+      confirmTcInit.value = true
+    })
+    return
+  }
+  resetSafetyConfirms()
+  await send({ action: 'initialize' })
+}
+
 async function acknowledgeUncertain() {
   if (!recoveryChecked.value || pending.value || !online.value) return
   await send({ action: 'acknowledge' })
@@ -293,7 +421,7 @@ function handleSaveConfigPill() {
   send({ action: 'save_config' })
 }
 
-// Active job elapsed timer
+// Active job elapsed timer + topbar clock (updated every 15s unless job active)
 const activeJob = computed(() => {
   const j = status.value?.control?.job
   return j && !j.uncertain ? j : null
@@ -304,6 +432,10 @@ const activeJobElapsed = computed(() => {
   const secs = Math.max(0, Math.floor((nowTick.value - new Date(activeJob.value.startedAt).getTime()) / 1000))
   return `${String(Math.floor(secs / 60)).padStart(2, '0')}:${String(secs % 60).padStart(2, '0')}`
 })
+const topClock = computed(() =>
+  new Date(nowTick.value).toLocaleTimeString(locale.value, { hour: '2-digit', minute: '2-digit' }),
+)
+const allHomed = computed(() => ['x', 'y', 'z'].every(a => status.value?.homedAxes?.includes(a)))
 
 // Local printer switcher (never alters Desktop global activePrinter when unlocked!)
 function selectLocalPrinter(printer) {
@@ -325,28 +457,36 @@ function exitToDesktop() {
   globalThis.location.href = buildDesktopExitUrl(globalThis.location.href)
 }
 
-// Screensaver + First-Tap-Wake-Guard
+// Screensaver + First-Tap-Wake-Guard + Hardware Backlight integration
 const sleeping = ref(false)
 const wakeShieldActive = ref(false)
 let lastActivityAt = Date.now()
 let idleCheckTimer = null
 let wakeShieldTimer = null
+let clockTickCount = 0
 
 function markActivity() {
   lastActivityAt = Date.now()
 }
 
 function triggerSleep() {
-  if (isPrintActive.value || klipperNeedsRecovery.value || showToolchangerError.value) return
+  if (klipperNeedsRecovery.value || showToolchangerError.value) return
   closeNumpad()
   printerPickerOpen.value = false
   sleeping.value = true
+  // Hardware backlight: turn off when idle; dim to 15% if sleeping during an active print
+  if (backlightState.value?.available && backlightState.value?.writable) {
+    applyBacklight(isPrintActive.value ? { brightness: 15, power: 'on' } : { power: 'off' })
+  }
 }
 
 function wakeFromScreensaver(useGuard = true) {
   if (!sleeping.value) return
   sleeping.value = false
   lastActivityAt = Date.now()
+  if (backlightState.value?.available && backlightState.value?.writable) {
+    applyBacklight({ brightness: nightDim.value ? 15 : 85, power: 'on' })
+  }
   if (useGuard) {
     wakeShieldActive.value = true
     clearTimeout(wakeShieldTimer)
@@ -357,13 +497,14 @@ function wakeFromScreensaver(useGuard = true) {
 }
 
 onMounted(() => {
-  settingsStore.loadSettings().then(() => loadPresets())
+  profilesStore.loadSettings().then(() => loadPresets())
+  loadBacklight()
   idleCheckTimer = setInterval(() => {
-    if (activeJob.value) nowTick.value = Date.now()
+    clockTickCount += 1
+    if (activeJob.value || clockTickCount % 15 === 0) nowTick.value = Date.now()
     if (
       touchConfig.sleepSeconds > 0 &&
       !sleeping.value &&
-      !isPrintActive.value &&
       !klipperNeedsRecovery.value &&
       !showToolchangerError.value &&
       !activePrompt.value?.open &&
@@ -371,7 +512,10 @@ onMounted(() => {
       !numpad.value.open &&
       Date.now() - lastActivityAt >= touchConfig.sleepSeconds * 1000
     ) {
-      sleeping.value = true
+      // Allow auto-sleep in idle, OR auto night-dim during active prints if Night-Dim is enabled!
+      if (!isPrintActive.value || nightDim.value) {
+        triggerSleep()
+      }
     }
   }, 1000)
 })
@@ -383,7 +527,7 @@ onBeforeUnmount(() => {
   clearTimeout(safetyTimer)
 })
 
-// Top-bar quick telemetry when on non-home/non-heat screens
+// Top-bar quick telemetry
 const activeToolObj = computed(() => {
   const idx = Number.isInteger(status.value?.active) && status.value.active >= 0 ? status.value.active : 0
   return status.value?.tools?.[idx] ?? status.value?.tools?.[0] ?? null
@@ -392,6 +536,7 @@ const progressPercent = computed(() =>
   Number.isFinite(status.value?.progress) ? Math.round(Math.max(0, Math.min(1, status.value.progress)) * 100) : null,
 )
 const topStatusText = computed(() => {
+  if (connection.value === 'connecting' && !status.value) return t('Verbindet …')
   if (!online.value) return t('Offline')
   if (status.value?.printState === 'printing') {
     return progressPercent.value != null ? `${t('Druckt')} ${progressPercent.value}%` : t('Druckt')
@@ -405,24 +550,26 @@ const topStatusText = computed(() => {
 <template>
   <div
     class="touch-shell"
-    :class="{ 'hide-cursor': touchConfig.hideCursor }"
+    :class="{ 'hide-cursor': touchConfig.hideCursor, 'night-dim': nightDim && !sleeping }"
     :style="activeThemeVars"
     @pointerdown.capture="markActivity"
     @keydown.capture="markActivity"
+    @contextmenu.prevent
+    @dragstart.prevent
   >
-    <!-- 48px TOP BAR -->
+    <!-- 48px TOP BAR (ALWAYS ABOVE MODALS SO E-STOP IS NEVER BLOCKED!) -->
     <header class="touch-topbar">
       <div class="touch-topbar-left">
         <button
           type="button"
           class="touch-printer-pill"
-          :class="{ interactive: !touchConfig.locked && settingsStore.printers.value.length > 1 }"
-          :disabled="touchConfig.locked || settingsStore.printers.value.length <= 1"
+          :class="{ interactive: !touchConfig.locked && printersList.length > 1 }"
+          :disabled="touchConfig.locked || printersList.length <= 1"
           @click="printerPickerOpen = true"
         >
           <span class="touch-accent-dot" aria-hidden="true" />
           <strong>{{ printerName }}</strong>
-          <ChevronDown v-if="!touchConfig.locked && settingsStore.printers.value.length > 1" :size="14" />
+          <ChevronDown v-if="!touchConfig.locked && printersList.length > 1" :size="14" />
         </button>
 
         <span class="touch-conn-badge" :class="online ? 'online' : 'offline'">
@@ -440,6 +587,15 @@ const topStatusText = computed(() => {
           </template>
         </span>
 
+        <div v-if="online && !status?.displayMessage && activeTab === 'home'" class="touch-top-badges">
+          <span class="touch-top-chip" :class="{ ok: allHomed }">
+            <Home :size="12" />{{ allHomed ? 'XYZ' : '—' }}
+          </span>
+          <span v-if="status?.capabilities?.qgl || status?.capabilities?.zTilt" class="touch-top-chip" :class="{ ok: status?.levelingApplied }">
+            <Layers :size="12" />{{ status?.capabilities?.qgl ? 'QGL' : 'Z-Tilt' }}
+          </span>
+        </div>
+
         <button
           v-if="showSaveConfigPill"
           type="button"
@@ -447,11 +603,13 @@ const topStatusText = computed(() => {
           :class="{ confirming: confirmSaveConfig }"
           @click="handleSaveConfigPill"
         >
-          <Save :size="13" />{{ confirmSaveConfig ? t('Speichern?') : 'SAVE' }}
+          <Save :size="14" />{{ confirmSaveConfig ? t('Speichern?') : 'SAVE' }}
         </button>
       </div>
 
-      <!-- ISOLATED E-STOP (physical dead-zone gap via margin-left: auto + padding-left: 24px) -->
+      <span class="touch-top-clock">{{ topClock }}</span>
+
+      <!-- ISOLATED E-STOP (always top z-index, physical dead-zone divider) -->
       <div class="touch-estop-zone">
         <button
           type="button"
@@ -496,7 +654,7 @@ const topStatusText = computed(() => {
           class="touch-rail-btn"
           :class="{ active: activeTab === 'move' }"
           :aria-current="activeTab === 'move' ? 'page' : undefined"
-          @click="navigateTab('move', 'axes')"
+          @click="activeTab = 'move'"
         >
           <Move :size="22" />
           <span>{{ t('Achsen') }}</span>
@@ -526,94 +684,137 @@ const topStatusText = computed(() => {
       </nav>
 
       <main class="touch-stage">
-        <!-- ACTIVE JOB PROGRESS STRIP -->
-        <div v-if="activeJob" class="touch-job-strip" role="status">
-          <Loader2 :size="16" class="spinning" />
-          <strong>{{ t(activeJob.label) }}</strong>
-          <span v-if="activeJob.stepTotal > 1 && activeJob.step">
-            {{ activeJob.stepIndex }}/{{ activeJob.stepTotal }} · {{ t(activeJob.step) }}
-          </span>
-          <span class="touch-job-time">{{ activeJobElapsed }}</span>
-        </div>
-
-        <!-- SAFETY BANNER: TOOLCHANGER TOOL-DROP RECOVERY -->
-        <div v-if="showToolchangerError" class="touch-safety-bar danger" role="alert">
-          <AlertTriangle :size="18" />
-          <span>{{ t('Toolchanger-Fehler · Werkzeug prüfen') }}</span>
-          <button
-            type="button"
-            class="touch-btn touch-btn-sm"
-            :class="confirmTcRecover ? 'touch-btn-amber' : 'touch-btn-surface'"
-            :disabled="!!tcRecoverReason"
-            @click="handleTcRecover"
-          >
-            <RotateCw :size="15" />{{ confirmTcRecover ? t('Jetzt initialisieren?') : t('Wiederherstellen') }}
+        <!-- COLD BOOT / CONNECTING STATE (prevents misleading 1-Tool —°C flash!) -->
+        <div v-if="!status && !online" class="touch-boot-state">
+          <Loader2 v-if="connection === 'connecting'" :size="30" class="spinning" />
+          <WifiOff v-else :size="30" />
+          <strong>{{ connection === 'connecting' ? t('Verbinde mit {0} …', [printerName]) : t('{0} nicht erreichbar', [printerName]) }}</strong>
+          <button type="button" class="touch-btn touch-btn-surface" @click="refresh">
+            <RotateCw :size="16" />{{ t('Erneut prüfen') }}
           </button>
         </div>
 
-        <!-- STAGE VIEWS -->
-        <TouchHome
-          v-if="activeTab === 'home'"
-          :status="status"
-          :online="online"
-          :pending="pending"
-          :send="send"
-          :presets="presets"
-          :printer-id="scopedPrinterId"
-          :can-write="canWrite"
-          @open-numpad="openNumpad"
-          @navigate="navigateTab"
-          @command="send"
-        />
+        <template v-else>
+          <!-- ACTIVE JOB PROGRESS STRIP -->
+          <div v-if="activeJob" class="touch-job-strip" role="status">
+            <Loader2 :size="16" class="spinning" />
+            <strong>{{ t(activeJob.label) }}</strong>
+            <span v-if="activeJob.stepTotal > 1 && activeJob.step">
+              {{ activeJob.stepIndex }}/{{ activeJob.stepTotal }} · {{ t(activeJob.step) }}
+            </span>
+            <span class="touch-job-time">{{ activeJobElapsed }}</span>
+          </div>
 
-        <TouchHeat
-          v-else-if="activeTab === 'heat'"
-          :status="status"
-          :online="online"
-          :pending="pending"
-          :send="send"
-          :presets="presets"
-          @open-numpad="openNumpad"
-        />
+          <!-- SAFETY BANNER: TOOLCHANGER TOOL-DROP RECOVERY -->
+          <div v-if="showToolchangerError" class="touch-safety-bar danger" role="alert">
+            <AlertTriangle :size="18" />
+            <span>{{ t('Toolchanger-Fehler · Werkzeug prüfen') }}</span>
+            <button
+              type="button"
+              class="touch-btn touch-btn-sm"
+              :class="confirmTcRecover ? 'touch-btn-amber' : 'touch-btn-surface'"
+              :disabled="!!tcRecoverReason"
+              @click="handleTcRecover"
+            >
+              <RotateCw :size="15" />{{ confirmTcRecover ? t('Jetzt initialisieren?') : t('Wiederherstellen') }}
+            </button>
+          </div>
 
-        <TouchMove
-          v-else-if="activeTab === 'move'"
-          :status="status"
-          :online="online"
-          :pending="pending"
-          :send="send"
-          :initial-mode="moveInitialMode"
-          @open-numpad="openNumpad"
-        />
+          <!-- SAFETY BANNER: TOOLCHANGER UNINITIALIZED / DETECTION MISMATCH / CONFLICT -->
+          <div v-else-if="showToolchangerWarning" class="touch-safety-bar amber" role="alert">
+            <AlertTriangle :size="18" />
+            <span>
+              {{
+                status?.detectionConflict
+                  ? t('Mehrere Werkzeuge erkannt — Kontakte prüfen')
+                  : status?.detectionMismatch
+                    ? t('Werkzeugerkennung abweichend')
+                    : t('Toolchanger nicht initialisiert')
+              }}
+            </span>
+            <button
+              v-if="!status?.detectionConflict"
+              type="button"
+              class="touch-btn touch-btn-sm"
+              :class="confirmTcInit ? 'touch-btn-amber' : 'touch-btn-surface'"
+              :disabled="!!tcInitReason"
+              @click="handleTcInit"
+            >
+              <RotateCw :size="15" />{{ confirmTcInit ? t('Jetzt initialisieren?') : t('Initialisieren') }}
+            </button>
+          </div>
 
-        <TouchPrint
-          v-else-if="activeTab === 'print'"
-          :status="status"
-          :online="online"
-          :pending="pending"
-          :send="send"
-          :printer-id="scopedPrinterId"
-          @started="activeTab = 'home'"
-        />
+          <!-- STAGE VIEWS -->
+          <TouchHome
+            v-if="activeTab === 'home'"
+            :status="status"
+            :online="online"
+            :pending="pending"
+            :send="send"
+            :presets="presets"
+            :printer-id="scopedPrinterId"
+            :can-write="canWrite"
+            @open-numpad="openNumpad"
+            @navigate="navigateTab"
+            @command="send"
+            @toast="showLocalToast"
+          />
 
-        <TouchMore
-          v-else
-          :status="status"
-          :online="online"
-          :pending="pending"
-          :send="send"
-          :printer-id="scopedPrinterId"
-          :locked="touchConfig.locked"
-          :can-write="canWrite"
-          @sleep="triggerSleep"
-          @exit-desktop="exitToDesktop"
-          @refresh="refresh"
-          @toast="showLocalToast"
-        />
+          <TouchHeat
+            v-else-if="activeTab === 'heat'"
+            :status="status"
+            :online="online"
+            :pending="pending"
+            :send="send"
+            :presets="presets"
+            @open-numpad="openNumpad"
+          />
+
+          <TouchMove
+            v-else-if="activeTab === 'move'"
+            :status="status"
+            :online="online"
+            :pending="pending"
+            :send="send"
+            :initial-mode="moveInitialMode"
+            @open-numpad="openNumpad"
+            @mode-change="m => (moveInitialMode = m)"
+          />
+
+          <TouchPrint
+            v-else-if="activeTab === 'print'"
+            :status="status"
+            :online="online"
+            :pending="pending"
+            :send="send"
+            :printer-id="scopedPrinterId"
+            @started="activeTab = 'home'"
+          />
+
+          <TouchMore
+            v-else
+            :status="status"
+            :online="online"
+            :pending="pending"
+            :send="send"
+            :printer-id="scopedPrinterId"
+            :locked="touchConfig.locked"
+            :can-write="canWrite"
+            :backlight="backlightState"
+            :night-dim="nightDim"
+            @sleep="triggerSleep"
+            @exit-desktop="exitToDesktop"
+            @refresh="refresh"
+            @toast="showLocalToast"
+            @open-numpad="openNumpad"
+            @set-backlight="applyBacklight"
+            @toggle-night-dim="toggleNightDim"
+          />
+        </template>
       </main>
     </div>
 
-    <!-- FLOATING TOAST -->
+    <!-- TOP-CENTER FLOATING TOAST (never covers bottom action buttons!) -->
     <button
       v-if="activeToast && !activeJob && !status?.control?.job?.uncertain"
       type="button"
@@ -628,7 +829,7 @@ const topStatusText = computed(() => {
       <X :size="14" />
     </button>
 
-    <!-- KLIPPER SHUTDOWN / ERROR FULL RECOVERY MODAL -->
+    <!-- KLIPPER SHUTDOWN / ERROR RECOVERY MODAL (below 48px topbar so E-Stop stays accessible!) -->
     <div v-if="klipperNeedsRecovery" class="touch-overlay" role="alertdialog" aria-modal="true">
       <div class="touch-sheet touch-recovery-sheet">
         <div class="touch-sheet-head">
@@ -637,6 +838,26 @@ const topStatusText = computed(() => {
         <p class="touch-recovery-msg">
           {{ status.klipperMessage || t('Klipper wurde angehalten und kann hier direkt neu gestartet werden.') }}
         </p>
+        <div v-if="recoveryPowerDevices.length" class="touch-recovery-power">
+          <button
+            v-for="dev in recoveryPowerDevices"
+            :key="dev.device"
+            type="button"
+            class="touch-btn touch-btn-sm"
+            :class="confirmRestart === `pwr:${dev.device}` ? 'touch-btn-amber' : dev.status === 'on' ? 'touch-btn-ok' : 'touch-btn-surface'"
+            :disabled="!canWrite || restarting"
+            @click="toggleRecoveryPower(dev)"
+          >
+            <Power :size="14" />
+            {{
+              confirmRestart === `pwr:${dev.device}`
+                ? dev.status === 'on'
+                  ? t('{0} ausschalten?', [dev.device])
+                  : t('{0} einschalten?', [dev.device])
+                : `${dev.device} · ${dev.status === 'on' ? t('An') : t('Aus')}`
+            }}
+          </button>
+        </div>
         <div class="touch-confirm-actions">
           <button
             type="button"
@@ -701,7 +922,7 @@ const topStatusText = computed(() => {
         </div>
         <div class="touch-printer-list">
           <button
-            v-for="p in settingsStore.printers.value"
+            v-for="p in printersList"
             :key="p.id"
             type="button"
             class="touch-btn touch-printer-choice"
@@ -725,22 +946,25 @@ const topStatusText = computed(() => {
       :min="numpad.min"
       :max="numpad.max"
       :allow-decimal="numpad.allowDecimal"
+      :confirm-presets="numpad.confirmPresets"
       :presets="numpad.presets"
       @close="closeNumpad"
       @confirm="confirmNumpad"
     />
 
-    <!-- NATIVE KLIPPER ACTION:PROMPT_* DIALOG -->
+    <!-- IN-SHELL KLIPPER ACTION:PROMPT_* DIALOG (inline=true -> NEVER covers 48px E-Stop topbar!) -->
     <PromptDialog
+      v-if="!klipperNeedsRecovery"
+      inline
       :prompt="activePrompt"
       :busy="pending"
       @action="gcode => send({ action: 'prompt_action', gcode })"
       @dismiss="send({ action: 'prompt_action', dismiss: true })"
     />
 
-    <!-- SCREENSAVER + FIRST-TAP-WAKE-GUARD SHIELD -->
+    <!-- SCREENSAVER (mounted ONLY while sleeping -> zero background timers when awake!) -->
     <TouchScreensaver
-      :active="sleeping"
+      v-if="sleeping"
       :printer-name="printerName"
       :status="status"
       :online="online"

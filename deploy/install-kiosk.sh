@@ -21,7 +21,7 @@ SERVICE_PATH="/etc/systemd/system/dockyard-kiosk.service"
 ENV_FILE="$APP_DIR/kiosk.env"
 
 MODE="install"
-PRINTER="stormtrooper"
+PRINTER=""
 HOST="http://127.0.0.1:4173"
 SLEEP="300"
 WIDTH="800"
@@ -38,7 +38,7 @@ for arg in "$@"; do
     --height=*) HEIGHT="${arg#*=}" ;;
     -h|--help)
       echo "Verwendung:"
-      echo "  sudo $0 [--printer=stormtrooper] [--host=http://127.0.0.1:4173] [--sleep=300]"
+      echo "  sudo $0 [--printer=<id>] [--host=http://127.0.0.1:4173] [--sleep=300]"
       echo "  sudo $0 --restore-helix"
       echo "  sudo $0 --switch-dockyard"
       exit 0
@@ -63,6 +63,12 @@ if [[ "$MODE" == "restore-helix" ]]; then
   echo "==> Stoppe DOCKYARD Kiosk und starte HelixScreen wieder …"
   systemctl stop dockyard-kiosk.service 2>/dev/null || true
   systemctl disable dockyard-kiosk.service 2>/dev/null || true
+  for unit in helixscreen-update.path helixscreen-update.service; do
+    if systemctl list-unit-files "$unit" >/dev/null 2>&1; then
+      systemctl enable "$unit" 2>/dev/null || true
+      systemctl start "$unit" 2>/dev/null || true
+    fi
+  done
   systemctl enable helixscreen.service
   systemctl start helixscreen.service
   systemctl is-active helixscreen.service
@@ -100,7 +106,7 @@ fi
 
 chmod +x "$SCRIPT_DIR/start-kiosk.sh" "$SCRIPT_DIR/install-kiosk.sh"
 
-echo "==> Schreibe $ENV_FILE (Drucker: $PRINTER, Host: $HOST) …"
+echo "==> Schreibe $ENV_FILE (Drucker: ${PRINTER:-<Standard>}, Host: $HOST) …"
 cat > "$ENV_FILE" <<EOF
 DOCKYARD_HOST="$HOST"
 DOCKYARD_PRINTER="$PRINTER"
@@ -112,12 +118,19 @@ DOCKYARD_HEIGHT="$HEIGHT"
 EOF
 chown "$TARGET_USER:$TARGET_GROUP" "$ENV_FILE"
 
+echo "==> Installiere DSI-Backlight udev-Regel (video-Gruppe) …"
+cat > /etc/udev/rules.d/99-dockyard-backlight.rules <<'EOF'
+SUBSYSTEM=="backlight", ACTION=="add", RUN+="/bin/chgrp video /sys/class/backlight/%k/brightness /sys/class/backlight/%k/bl_power", RUN+="/bin/chmod g+w /sys/class/backlight/%k/brightness /sys/class/backlight/%k/bl_power"
+EOF
+udevadm control --reload-rules 2>/dev/null || true
+udevadm trigger --subsystem-match=backlight 2>/dev/null || true
+
 echo "==> Installiere $SERVICE_PATH …"
 cat > "$SERVICE_PATH" <<EOF
 [Unit]
 Description=DOCKYARD 800x480 Touch HMI Kiosk
 StartLimitIntervalSec=0
-After=systemd-user-sessions.service plymouth-quit-wait.service network-online.target moonraker.service
+After=systemd-user-sessions.service plymouth-quit-wait.service network-online.target moonraker.service dockyard.service
 Wants=dbus.socket systemd-logind.service network-online.target
 After=dbus.socket systemd-logind.service
 ConditionPathExists=/dev/tty0
@@ -136,6 +149,10 @@ TTYPath=/dev/tty7
 TTYReset=yes
 TTYVHangup=yes
 TTYVTDisallocate=yes
+Nice=5
+OOMScoreAdjust=500
+MemoryHigh=384M
+MemoryMax=512M
 ExecStart=/usr/bin/xinit ${SCRIPT_DIR}/start-kiosk.sh -- :0 vt7 -nocursor -nolisten tcp
 Restart=always
 RestartSec=3
@@ -144,9 +161,9 @@ RestartSec=3
 WantedBy=multi-user.target
 EOF
 
-# Ensure Xorg allows non-root user launch on tty7 (same as KlipperScreen)
+# Ensure Xorg allows non-root user launch on tty7 (both lines required!)
 mkdir -p /etc/X11
-if [[ ! -f /etc/X11/Xwrapper.config ]] || ! grep -q "allowed_users=anybody" /etc/X11/Xwrapper.config; then
+if [[ ! -f /etc/X11/Xwrapper.config ]] || ! grep -q "allowed_users=anybody" /etc/X11/Xwrapper.config || ! grep -q "needs_root_rights=yes" /etc/X11/Xwrapper.config; then
   cat > /etc/X11/Xwrapper.config <<EOF
 needs_root_rights=yes
 allowed_users=anybody

@@ -24,6 +24,7 @@ import {
   ArrowUpFromLine,
   Eye,
   MessageSquare,
+  Disc,
 } from '@lucide/vue'
 import { t, locale } from '../i18n.mjs'
 import { heatState } from '../../server/status.mjs'
@@ -42,7 +43,7 @@ const props = defineProps({
   canWrite: { type: Boolean, default: true },
 })
 
-const emit = defineEmits(['open-numpad', 'navigate', 'command'])
+const emit = defineEmits(['open-numpad', 'navigate', 'command', 'toast'])
 
 const isToolchanger = computed(() => Boolean(props.status?.isToolchanger))
 const tools = computed(() => props.status?.tools ?? [])
@@ -50,6 +51,7 @@ const extruder0 = computed(() => tools.value[0] ?? {})
 const bed = computed(() => props.status?.bed ?? {})
 
 const isPrintActive = computed(() => props.online && ['printing', 'paused'].includes(props.status?.printState))
+const isPrinting = computed(() => props.status?.printState === 'printing')
 const peekStandby = ref(false)
 const showPrintHud = computed(() => isPrintActive.value && !peekStandby.value)
 
@@ -59,6 +61,7 @@ watch(isPrintActive, active => {
     excludeModalOpen.value = false
     resetCancelConfirm()
     resetExcludeConfirm()
+    resetSaveZConfirm()
   }
 })
 
@@ -133,12 +136,21 @@ const tempInt = value => (typeof value === 'number' && Number.isFinite(value) ? 
 const zSteps = [0.005, 0.01, 0.025, 0.05]
 const zStep = ref(0.01)
 const confirmCancel = ref(false)
+const confirmSaveZ = ref(false)
+const lastSavedZ = ref(null)
 let cancelTimer = null
+let saveZTimer = null
 
 function resetCancelConfirm() {
   confirmCancel.value = false
   clearTimeout(cancelTimer)
   cancelTimer = null
+}
+
+function resetSaveZConfirm() {
+  confirmSaveZ.value = false
+  clearTimeout(saveZTimer)
+  saveZTimer = null
 }
 
 const pauseAction = computed(() => (props.status?.printState === 'paused' ? 'resume' : 'pause'))
@@ -150,14 +162,63 @@ const speedReason = computed(() => printControlReason(props.status, 'tune_speed'
 const flowReason = computed(() => printControlReason(props.status, 'tune_flow', props.online, props.pending))
 const excludeReason = computed(() => printControlReason(props.status, 'exclude_object', props.online, props.pending))
 const pauseNextReason = computed(() => printControlReason(props.status, 'pause_next_layer', props.online, props.pending))
+const pauseAtReason = computed(() => printControlReason(props.status, 'pause_at_layer', props.online, props.pending))
 
-const canSaveZ = computed(() => !saveZReason.value && Boolean(props.status?.capabilities?.zOffsetSaveTarget))
+const zAlreadySaved = computed(
+  () => lastSavedZ.value != null && props.status?.zOffset != null && Math.abs(lastSavedZ.value - props.status.zOffset) < 1e-5,
+)
+const canSaveZ = computed(() => !saveZReason.value && !zAlreadySaved.value && Boolean(props.status?.capabilities?.zOffsetSaveTarget))
 const formattedZOffset = computed(() => {
   const z = props.status?.zOffset
   if (z == null) return '—'
   const sign = z > 0 ? '+' : ''
   return `${sign}${z.toLocaleString(locale.value, { minimumFractionDigits: 3, maximumFractionDigits: 3 })}`
 })
+
+async function stepZ(delta) {
+  if (zReason.value) return
+  lastSavedZ.value = null
+  resetSaveZConfirm()
+  await props.send({ action: 'tune_z_offset', delta })
+}
+
+async function handleSaveZTap() {
+  if (!canSaveZ.value) return
+  if (!confirmSaveZ.value) {
+    confirmSaveZ.value = true
+    clearTimeout(saveZTimer)
+    saveZTimer = setTimeout(resetSaveZConfirm, 5000)
+    return
+  }
+  resetSaveZConfirm()
+  const snap = props.status?.zOffset
+  const ok = await props.send({ action: 'save_z_offset' })
+  if (ok) lastSavedZ.value = snap
+}
+
+function openPauseAtLayerNumpad() {
+  if (pauseAtReason.value) return
+  if (props.status?.pauseAtLayer?.targetEnabled) {
+    props.send({ action: 'pause_at_layer', enable: false })
+    return
+  }
+  const cur = Number.isFinite(props.status?.printLayer) ? props.status.printLayer : 1
+  const total = props.status?.printTotalLayers ?? printMeta.value?.layerCount ?? 999
+  emit('open-numpad', {
+    title: t('Pause bei Layer'),
+    unit: 'L',
+    initialValue: Math.min(total, cur + 5),
+    min: Math.max(1, cur + 1),
+    max: Math.max(cur + 1, total),
+    confirmPresets: true,
+    presets: [
+      { label: `+1 (${cur + 1})`, value: Math.min(total, cur + 1) },
+      { label: `+5 (${cur + 5})`, value: Math.min(total, cur + 5) },
+      { label: `+10 (${cur + 10})`, value: Math.min(total, cur + 10) },
+    ],
+    onConfirm: layer => props.send({ action: 'pause_at_layer', enable: true, layer }),
+  })
+}
 
 async function handleCancelTap() {
   if (cancelReason.value) return
@@ -252,6 +313,7 @@ const activeToolObj = computed(() => tools.value[activeToolId.value] ?? extruder
 // 6-Toolchanger Tool Action Sheet
 const sheetToolId = ref(null)
 const sheetTool = computed(() => (sheetToolId.value != null ? tools.value[sheetToolId.value] ?? null : null))
+const hasPurgeAction = computed(() => Boolean(props.status?.capabilities?.toolActions?.purge))
 
 function openToolSheet(id) {
   sheetToolId.value = id
@@ -265,9 +327,21 @@ function toolReason(action, id) {
   return toolActionReason(props.status, action, id, props.online, props.pending)
 }
 
+const sheetBlockSummary = computed(() => {
+  const tool = sheetTool.value
+  if (!tool) return ''
+  const primaryAction = tool.detected ? 'park' : props.status?.detected != null ? 'select' : 'pickup'
+  return toolReason(primaryAction, tool.id) || ''
+})
+
 async function runToolSheetAction(action) {
   const id = sheetToolId.value
-  if (id == null || toolReason(action, id)) return
+  if (id == null) return
+  const reason = toolReason(action, id)
+  if (reason) {
+    emit('toast', { ok: false, message: reason })
+    return
+  }
   closeToolSheet()
   await props.send({ action, tool: id })
 }
@@ -278,15 +352,57 @@ function toggleSheetFilamentSensor() {
   props.send({ action: 'filament_sensor', sensor: tool.filamentSensorName, enabled: !tool.filamentEnabled })
 }
 
+// 1-Tool Spoolman quick picker modal
+const spoolModalOpen = ref(false)
+const spoolList = ref([])
+const loadingSpools = ref(false)
+let spoolAbort = null
+
+async function openSpoolPicker() {
+  if (!props.canWrite || !props.online || isToolchanger.value) return
+  spoolModalOpen.value = true
+  spoolAbort?.abort()
+  spoolAbort = new AbortController()
+  loadingSpools.value = true
+  try {
+    const res = await fetch(withPrinterParam('/api/spoolman/spools', props.printerId), { signal: spoolAbort.signal })
+    const data = await res.json().catch(() => ({}))
+    spoolList.value = Array.isArray(data?.spools) ? data.spools : []
+  } catch {
+    spoolList.value = []
+  } finally {
+    loadingSpools.value = false
+  }
+}
+
+async function selectSpool(spoolId) {
+  spoolModalOpen.value = false
+  try {
+    const headers = { 'Content-Type': 'application/json', 'X-Cockpit-Request': '1' }
+    if (props.printerId) headers['X-Dockyard-Printer'] = props.printerId
+    const res = await fetch(withPrinterParam('/api/spoolman/active', props.printerId), {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ spoolId }),
+      signal: AbortSignal.timeout(8000),
+    })
+    const data = await res.json().catch(() => ({}))
+    if (!res.ok) throw new Error(data.error || 'Spule konnte nicht gewechselt werden.')
+    emit('toast', { ok: true, message: spoolId == null ? 'Spule abgewählt.' : 'Aktive Spule aktualisiert.' })
+  } catch (err) {
+    emit('toast', { ok: false, message: err.message || 'Spule konnte nicht gewechselt werden.' })
+  }
+}
+
 // Shared Standby Helpers
 const busy = computed(() => props.pending || Boolean(props.status?.control?.job))
 const enabled = computed(() => props.online && props.status?.klipperState === 'ready' && !busy.value)
 const moving = computed(
   () => ['printing', 'paused'].includes(props.status?.printState) || props.status?.idleState === 'Printing' || props.status?.loadWatchActive,
 )
-const motion = computed(() => enabled.value && !moving.value && !props.status?.detectionMismatch)
+const motion = computed(() => enabled.value && !moving.value && !props.status?.detectionMismatch && props.status?.toolchangerState !== 'error')
 const homing = computed(
-  () => enabled.value && !moving.value && (!props.status?.detectionMismatch || props.status?.homingCanInitialize),
+  () => enabled.value && !moving.value && (!props.status?.detectionMismatch || props.status?.homingCanInitialize) && props.status?.toolchangerState !== 'error',
 )
 const allHomed = computed(() => ['x', 'y', 'z'].every(a => props.status?.homedAxes?.includes(a)))
 
@@ -299,6 +415,25 @@ const levelingApplied = computed(() => Boolean(props.status?.qglApplied || props
 
 const watchAction = computed(() => (props.status?.loadWatchActive ? 'watch_stop' : 'watch_start'))
 const watchReason = computed(() => auxActionReason(props.status, watchAction.value, props.online, props.pending))
+
+function handleLevelingTap() {
+  if (!motion.value || !allHomed.value) {
+    emit('toast', {
+      ok: false,
+      message: !allHomed.value ? 'Zuerst alle Achsen homen.' : 'Aktuell nicht verfügbar.',
+    })
+    return
+  }
+  props.send({ action: levelingKind.value })
+}
+
+function handleWatchTap() {
+  if (watchReason.value) {
+    emit('toast', { ok: false, message: watchReason.value })
+    return
+  }
+  props.send({ action: watchAction.value })
+}
 
 const chamberTemp = computed(
   () =>
@@ -418,7 +553,7 @@ function openFlowNumpad() {
 const topPresets = computed(() => (props.presets ?? []).slice(0, 3))
 
 function apply1ToolPreset(preset) {
-  if (!enabled.value) return
+  if (!enabled.value || isPrinting.value) return
   const e = Number.isFinite(preset?.tools?.[0]) ? Math.round(preset.tools[0]) : null
   const b = Number.isFinite(preset?.bed) ? Math.round(preset.bed) : null
   if (e == null && b == null) return
@@ -436,8 +571,10 @@ function axisPos(axis, idx) {
 
 onBeforeUnmount(() => {
   metaAbort?.abort()
+  spoolAbort?.abort()
   resetCancelConfirm()
   resetExcludeConfirm()
+  resetSaveZConfirm()
 })
 </script>
 
@@ -516,21 +653,19 @@ onBeforeUnmount(() => {
     </div>
 
     <div class="touch-hud-right">
-      <div class="touch-hud-temps">
+      <div class="touch-hud-temps" :class="{ three: chamberTemp != null }">
         <button type="button" class="touch-mini-card" @click="openNozzleNumpad(activeToolId)">
           <span class="touch-mini-label">
             <Flame :size="13" />{{ isToolchanger ? `T${activeToolId}` : t('Düse') }}
           </span>
           <strong>
-            {{ tempInt(activeToolObj.temperature) }}
-            <small>/ {{ activeToolObj.target ? `${Math.round(activeToolObj.target)}°` : t('Aus') }}</small>
+            {{ tempInt(activeToolObj.temperature) }}<small>/{{ activeToolObj.target ? `${Math.round(activeToolObj.target)}°` : t('Aus') }}</small>
           </strong>
         </button>
         <button type="button" class="touch-mini-card" @click="openBedNumpad">
           <span class="touch-mini-label"><Thermometer :size="13" />{{ t('Bett') }}</span>
           <strong>
-            {{ tempInt(bed.temperature) }}
-            <small>/ {{ bed.target ? `${Math.round(bed.target)}°` : t('Aus') }}</small>
+            {{ tempInt(bed.temperature) }}<small>/{{ bed.target ? `${Math.round(bed.target)}°` : t('Aus') }}</small>
           </strong>
         </button>
         <div v-if="chamberTemp != null" class="touch-mini-card static">
@@ -561,7 +696,7 @@ onBeforeUnmount(() => {
             type="button"
             class="touch-btn touch-btn-surface"
             :disabled="!!zReason"
-            @click="!zReason && send({ action: 'tune_z_offset', delta: -zStep })"
+            @click="stepZ(-zStep)"
           >
             <ArrowDown :size="18" />−{{ zStep }}
           </button>
@@ -569,19 +704,21 @@ onBeforeUnmount(() => {
             type="button"
             class="touch-btn touch-btn-surface"
             :disabled="!!zReason"
-            @click="!zReason && send({ action: 'tune_z_offset', delta: zStep })"
+            @click="stepZ(zStep)"
           >
             <ArrowUp :size="18" />+{{ zStep }}
           </button>
           <button
             v-if="status?.capabilities?.zOffsetSaveTarget"
             type="button"
-            class="touch-btn touch-btn-surface touch-btn-icon"
+            class="touch-btn touch-btn-icon"
+            :class="confirmSaveZ ? 'touch-btn-amber' : 'touch-btn-surface'"
             :disabled="!canSaveZ"
-            :aria-label="t('Z-Offset übernehmen')"
-            @click="canSaveZ && send({ action: 'save_z_offset' })"
+            :aria-label="confirmSaveZ ? t('Nochmal tippen zum Übernehmen') : t('Z-Offset übernehmen')"
+            @click="handleSaveZTap"
           >
-            <Save :size="18" />
+            <Check v-if="confirmSaveZ" :size="18" />
+            <Save v-else :size="18" />
           </button>
         </div>
       </div>
@@ -604,7 +741,7 @@ onBeforeUnmount(() => {
           class="touch-btn touch-btn-surface"
           @click="excludeModalOpen = true"
         >
-          <Ban :size="16" />{{ t('Objekte ({0})', [excludeData.objects.length - excludedSet.size]) }}
+          <Ban :size="15" />{{ t('Objekte ({0})', [excludeData.objects.length - excludedSet.size]) }}
         </button>
         <button
           v-if="status?.capabilities?.pauseNextLayer"
@@ -614,7 +751,21 @@ onBeforeUnmount(() => {
           :disabled="!!pauseNextReason"
           @click="!pauseNextReason && send({ action: 'pause_next_layer', enable: !status?.pauseAtLayer?.nextLayer })"
         >
-          <Layers :size="16" />{{ status?.pauseAtLayer?.nextLayer ? t('Layer-Pause aktiv') : t('Nächster Layer') }}
+          <Layers :size="15" />{{ status?.pauseAtLayer?.nextLayer ? t('Layer-Pause') : t('Nächster Layer') }}
+        </button>
+        <button
+          v-if="status?.capabilities?.pauseAtLayer"
+          type="button"
+          class="touch-btn"
+          :class="status?.pauseAtLayer?.targetEnabled ? 'touch-btn-amber' : 'touch-btn-surface'"
+          :disabled="!!pauseAtReason"
+          @click="openPauseAtLayerNumpad"
+        >
+          <Layers :size="15" />{{
+            status?.pauseAtLayer?.targetEnabled && status?.pauseAtLayer?.targetLayer != null
+              ? `L${status.pauseAtLayer.targetLayer}`
+              : t('Layer N')
+          }}
         </button>
       </div>
     </div>
@@ -640,31 +791,35 @@ onBeforeUnmount(() => {
           heating: online && heatClass(tool) === 'heating',
           holding: online && heatClass(tool) === 'holding',
         }"
+        :style="tool.material?.color ? { '--tool-mat-color': tool.material.color } : undefined"
         @click="openToolSheet(tool.id)"
       >
         <div class="touch-tc-tile-head">
           <strong>T{{ tool.id }}</strong>
-          <span v-if="online && tool.detected" class="touch-mounted-dot" :aria-label="t('Aufgenommen')">
-            <Check :size="12" />
+          <span class="touch-tc-tile-indicators">
+            <span
+              v-if="tool.filamentEnabled === true"
+              class="touch-fil-dot"
+              :class="tool.filamentDetected ? 'present' : 'empty'"
+              :aria-label="tool.filamentDetected ? t('Filament erkannt') : t('Kein Filament')"
+            />
+            <span v-if="online && tool.detected" class="touch-mounted-dot" :aria-label="t('Aufgenommen')">
+              <Check :size="12" />
+            </span>
           </span>
-          <span
-            v-else-if="tool.filamentEnabled === true"
-            class="touch-fil-dot"
-            :class="tool.filamentDetected ? 'present' : 'empty'"
-          />
         </div>
         <div class="touch-tc-temp">
           <span>{{ tempInt(tool.temperature) }}</span>
-          <small v-if="tool.target > 0">/ {{ Math.round(tool.target) }}°</small>
+          <small>{{ tool.target > 0 ? `→ ${Math.round(tool.target)}°` : t('Aus') }}</small>
         </div>
         <div class="touch-tc-meta">
           <span>{{ tool.material?.type || (tool.detected ? t('Aufgenommen') : t('Im Dock')) }}</span>
-          <span
-            v-if="tool.filamentEnabled === false"
-            class="touch-tc-fil-off"
-          >
+          <span v-if="tool.filamentEnabled === false" class="touch-tc-fil-off">
             {{ t('Sensor aus') }}
           </span>
+        </div>
+        <div class="touch-tile-pwm">
+          <div class="touch-tile-pwm-fill" :style="{ width: `${Math.round((tool.power ?? 0) * 100)}%` }" />
         </div>
       </button>
     </div>
@@ -687,41 +842,39 @@ onBeforeUnmount(() => {
           :disabled="!homing"
           @click="send({ action: 'home', axis: 'all' })"
         >
-          <Home :size="17" />{{ t('Home All') }}
+          <Home :size="16" />{{ t('Alle homen') }}
         </button>
         <button
           v-if="levelingKind"
           type="button"
           class="touch-btn"
-          :class="levelingApplied && online ? 'touch-btn-ok' : 'touch-btn-surface'"
-          :disabled="!motion || !allHomed"
-          @click="send({ action: levelingKind })"
+          :class="[levelingApplied && online ? 'touch-btn-ok' : 'touch-btn-surface', { 'soft-disabled': !motion || !allHomed }]"
+          @click="handleLevelingTap"
         >
-          {{ levelingKind === 'qgl' ? 'QGL' : 'Z-Tilt' }}
+          <Layers :size="16" />{{ levelingKind === 'qgl' ? 'QGL' : 'Z-Tilt' }}
         </button>
         <button
           type="button"
           class="touch-btn"
-          :class="status?.loadWatchActive ? 'touch-btn-accent' : 'touch-btn-surface'"
-          :disabled="!!watchReason"
-          @click="!watchReason && send({ action: watchAction })"
+          :class="[status?.loadWatchActive ? 'touch-btn-accent' : 'touch-btn-surface', { 'soft-disabled': !!watchReason }]"
+          @click="handleWatchTap"
         >
-          {{ status?.loadWatchActive ? t('Einlegehilfe Fertig') : t('Einlegehilfe') }}
+          <Disc :size="16" />{{ status?.loadWatchActive ? t('Aktiv · Fertig') : t('Einlegehilfe') }}
         </button>
         <button
           type="button"
           class="touch-btn touch-btn-surface"
-          :disabled="!enabled || status?.printState === 'printing'"
+          :disabled="!enabled || isPrinting"
           @click="send({ action: 'heaters_off' })"
         >
-          <Snowflake :size="17" />{{ t('Abkühlen') }}
+          <Snowflake :size="16" />{{ t('Abkühlen') }}
         </button>
       </div>
     </div>
   </section>
 
   <!-- MODE C: 1-TOOL STANDBY HOME -->
-  <section v-else class="touch-1t-home" :aria-label="t('Cockpit')">
+  <section v-else class="touch-1t-home" :class="{ peeking: isPrintActive }" :aria-label="t('Cockpit')">
     <div v-if="isPrintActive" class="touch-return-hud-bar">
       <span>{{ t('Druck aktiv') }}: <strong>{{ status.filename }}</strong> ({{ progressPercent ?? 0 }} %)</span>
       <button type="button" class="touch-btn touch-btn-accent touch-btn-sm" @click="peekStandby = false">
@@ -795,9 +948,21 @@ onBeforeUnmount(() => {
               : t('Kein Filament')
         }}
       </button>
-      <span v-if="status?.spoolman?.activeSpool" class="touch-pill muted">
-        {{ status.spoolman.activeSpool.material || status.spoolman.activeSpool.name }}
-      </span>
+      <button
+        v-if="status?.spoolman?.available"
+        type="button"
+        class="touch-pill-btn"
+        :disabled="!canWrite || !online"
+        @click="openSpoolPicker"
+      >
+        <span
+          v-if="status.spoolman.activeSpool?.color"
+          class="touch-color-dot"
+          :style="{ background: status.spoolman.activeSpool.color }"
+          aria-hidden="true"
+        />
+        {{ status.spoolman.activeSpool ? (status.spoolman.activeSpool.material || status.spoolman.activeSpool.name) : t('Spule wählen') }}
+      </button>
     </div>
 
     <div class="touch-1t-preheat-row">
@@ -806,7 +971,7 @@ onBeforeUnmount(() => {
         :key="preset.name"
         type="button"
         class="touch-btn touch-btn-surface"
-        :disabled="!enabled"
+        :disabled="!enabled || isPrinting"
         @click="apply1ToolPreset(preset)"
       >
         <strong>{{ preset.name }}</strong>
@@ -815,7 +980,7 @@ onBeforeUnmount(() => {
       <button
         type="button"
         class="touch-btn touch-btn-surface"
-        :disabled="!enabled"
+        :disabled="!enabled || isPrinting"
         @click="send({ action: 'temperature', heater: 'extruder', target: 140 })"
       >
         <strong>140°</strong><small>{{ t('Düse') }}</small>
@@ -823,7 +988,7 @@ onBeforeUnmount(() => {
       <button
         type="button"
         class="touch-btn touch-btn-surface"
-        :disabled="!enabled || status?.printState === 'printing'"
+        :disabled="!enabled || isPrinting"
         @click="send({ action: 'heaters_off' })"
       >
         <Snowflake :size="16" />{{ t('Abkühlen') }}
@@ -838,7 +1003,7 @@ onBeforeUnmount(() => {
         :disabled="!homing"
         @click="send({ action: 'home', axis: 'all' })"
       >
-        <Home :size="18" />{{ t('Home All') }}
+        <Home :size="18" />{{ t('Alle homen') }}
       </button>
       <button
         v-if="levelingKind"
@@ -848,7 +1013,7 @@ onBeforeUnmount(() => {
         :disabled="!motion || !allHomed"
         @click="send({ action: levelingKind })"
       >
-        {{ levelingKind === 'qgl' ? 'QGL' : 'Z-Tilt' }}
+        <Layers :size="18" />{{ levelingKind === 'qgl' ? 'QGL' : 'Z-Tilt' }}
       </button>
       <button
         v-else
@@ -888,25 +1053,34 @@ onBeforeUnmount(() => {
       <div class="touch-sheet-head">
         <div>
           <h2>T{{ sheetTool.id }} · {{ tempInt(sheetTool.temperature) }} <small v-if="sheetTool.target > 0">/ {{ Math.round(sheetTool.target) }}°</small></h2>
-          <p>{{ sheetTool.detected ? t('Aufgenommen') : t('Im Dock') }} · {{ sheetTool.material?.type || t('Material unbekannt') }}</p>
+          <p>
+            {{ sheetTool.detected ? t('Aufgenommen') : t('Im Dock') }} · {{ sheetTool.material?.type || t('Material unbekannt') }}
+            <template v-if="sheetTool.filamentEnabled === true">
+              · {{ sheetTool.filamentDetected ? t('Filament erkannt') : t('Kein Filament') }}
+            </template>
+          </p>
         </div>
         <button type="button" class="touch-btn touch-btn-ghost touch-btn-icon" :aria-label="t('Schließen')" @click="closeToolSheet">
           <X :size="20" />
         </button>
       </div>
 
+      <p v-if="sheetBlockSummary" class="touch-sheet-note">{{ t(sheetBlockSummary) }}</p>
+
       <div class="touch-sheet-grid">
         <button
+          v-if="!sheetTool.detected"
           type="button"
           class="touch-btn touch-btn-accent"
-          :disabled="!!toolReason(status?.detected != null && status?.detected !== sheetTool.id ? 'select' : 'pickup', sheetTool.id)"
-          @click="runToolSheetAction(status?.detected != null && status?.detected !== sheetTool.id ? 'select' : 'pickup')"
+          :disabled="!!toolReason(status?.detected != null ? 'select' : 'pickup', sheetTool.id)"
+          @click="runToolSheetAction(status?.detected != null ? 'select' : 'pickup')"
         >
-          {{ status?.detected != null && status?.detected !== sheetTool.id ? t('Wechseln') : t('Aufnehmen') }}
+          {{ status?.detected != null ? t('Wechseln') : t('Aufnehmen') }}
         </button>
         <button
+          v-else
           type="button"
-          class="touch-btn touch-btn-surface"
+          class="touch-btn touch-btn-ok"
           :disabled="!!toolReason('park', sheetTool.id)"
           @click="runToolSheetAction('park')"
         >
@@ -945,6 +1119,15 @@ onBeforeUnmount(() => {
           <Sparkles :size="17" />{{ t('Reinigen') }}
         </button>
         <button
+          v-if="hasPurgeAction"
+          type="button"
+          class="touch-btn touch-btn-surface"
+          :disabled="!!toolReason('purge', sheetTool.id)"
+          @click="runToolSheetAction('purge')"
+        >
+          <Droplets :size="17" />{{ t('Purge') }}
+        </button>
+        <button
           v-if="sheetTool.filamentSensorName && sheetTool.filamentEnabled != null"
           type="button"
           class="touch-btn touch-btn-surface touch-sheet-wide"
@@ -953,6 +1136,48 @@ onBeforeUnmount(() => {
         >
           {{ sheetTool.filamentEnabled ? t('Filamentsensor deaktivieren') : t('Filamentsensor aktivieren') }}
         </button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 1-TOOL SPOOLMAN QUICK PICKER -->
+  <div
+    v-if="spoolModalOpen"
+    class="touch-overlay"
+    role="dialog"
+    aria-modal="true"
+    :aria-label="t('Spule wählen')"
+    @click.self="spoolModalOpen = false"
+  >
+    <div class="touch-sheet touch-spool-sheet">
+      <div class="touch-sheet-head">
+        <h2><Disc :size="18" />{{ t('Spule wählen') }}</h2>
+        <button type="button" class="touch-btn touch-btn-ghost touch-btn-icon" :aria-label="t('Schließen')" @click="spoolModalOpen = false">
+          <X :size="20" />
+        </button>
+      </div>
+      <div class="touch-spool-list">
+        <button
+          v-if="status?.spoolman?.activeSpool"
+          type="button"
+          class="touch-btn touch-btn-ghost touch-spool-choice"
+          @click="selectSpool(null)"
+        >
+          <X :size="15" />{{ t('Keine Spule') }}
+        </button>
+        <button
+          v-for="sp in spoolList"
+          :key="sp.id"
+          type="button"
+          class="touch-btn touch-spool-choice"
+          :class="status?.spoolman?.activeSpool?.id === sp.id ? 'touch-btn-accent' : 'touch-btn-surface'"
+          @click="selectSpool(sp.id)"
+        >
+          <span class="touch-color-dot" :style="{ background: sp.color || 'var(--muted)' }" aria-hidden="true" />
+          <strong>{{ sp.name || sp.material || `#${sp.id}` }}</strong>
+          <small v-if="sp.remainingWeight != null">{{ Math.round(sp.remainingWeight) }} g</small>
+        </button>
+        <p v-if="!loadingSpools && !spoolList.length" class="touch-sheet-note">{{ t('Keine Spulen verfügbar.') }}</p>
       </div>
     </div>
   </div>
@@ -968,7 +1193,7 @@ onBeforeUnmount(() => {
   >
     <div class="touch-sheet touch-exclude-sheet">
       <div class="touch-sheet-head">
-        <h2><Ban :size="18" />{{ t('Objekte im Druck') }}</h2>
+        <h2><Ban :size="18" />{{ t('Objekte im Druck') }} ({{ excludeData.objects.length }})</h2>
         <button type="button" class="touch-btn touch-btn-ghost touch-btn-icon" :aria-label="t('Schließen')" @click="excludeModalOpen = false">
           <X :size="20" />
         </button>
@@ -1007,7 +1232,7 @@ onBeforeUnmount(() => {
             :disabled="!!excludeReason || excludedSet.has(obj.name)"
             @click="handleExcludeTap(obj.name)"
           >
-            <span>{{ obj.name }}</span>
+            <span class="touch-exclude-name">{{ obj.name }}</span>
             <small>
               {{
                 excludedSet.has(obj.name)

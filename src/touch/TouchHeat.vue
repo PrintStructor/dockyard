@@ -1,6 +1,6 @@
 <script setup>
-import { computed, ref } from 'vue'
-import { Flame, Thermometer, Snowflake, Fan } from '@lucide/vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { Flame, Thermometer, Snowflake, Fan, Layers } from '@lucide/vue'
 import { t, locale } from '../i18n.mjs'
 import { heatState } from '../../server/status.mjs'
 
@@ -15,6 +15,9 @@ const props = defineProps({
 const emit = defineEmits(['open-numpad'])
 
 const allTools = ref(false)
+const confirmCooldown = ref(false)
+let cooldownTimer = null
+
 const isToolchanger = computed(() => Boolean(props.status?.isToolchanger))
 const tools = computed(() => props.status?.tools ?? [])
 const bed = computed(() => props.status?.bed ?? {})
@@ -24,9 +27,22 @@ const tempFans = computed(() => (props.status?.sensors ?? []).filter(s => s.kind
 const busy = computed(() => props.pending || Boolean(props.status?.control?.job))
 const enabled = computed(() => props.online && props.status?.klipperState === 'ready' && !busy.value)
 const isPrinting = computed(() => props.status?.printState === 'printing')
+const isPaused = computed(() => props.status?.printState === 'paused')
 const moving = computed(
   () => ['printing', 'paused'].includes(props.status?.printState) || props.status?.idleState === 'Printing' || props.status?.loadWatchActive,
 )
+
+watch(moving, isMoving => {
+  if (isMoving) allTools.value = false
+})
+
+function resetCooldownConfirm() {
+  confirmCooldown.value = false
+  clearTimeout(cooldownTimer)
+  cooldownTimer = null
+}
+
+onBeforeUnmount(() => resetCooldownConfirm())
 
 const number = (value, digits = 1) =>
   typeof value === 'number' && Number.isFinite(value)
@@ -51,7 +67,7 @@ function editTool(toolId) {
     emit('open-numpad', {
       title: t('Alle Tools T0–T{0}', [tools.value.length - 1]),
       unit: '°C',
-      initialValue: tools.value[0]?.target ?? 0,
+      initialValue: tools.value[toolId]?.target ?? tools.value[0]?.target ?? 0,
       min: 0,
       max,
       presets: [
@@ -140,30 +156,61 @@ function editTempFan(sensor) {
 }
 
 async function applyPreset(preset) {
-  if (!enabled.value) return
-  const ext = Number.isFinite(preset?.tools?.[0]) ? Math.round(preset.tools[0]) : null
+  if (!enabled.value || isPrinting.value) return
+  const activeId = Number.isInteger(props.status?.active) && props.status.active >= 0 ? props.status.active : null
+  const ext = Number.isFinite(preset?.tools?.[activeId ?? 0] ?? preset?.tools?.[0])
+    ? Math.round(preset.tools[activeId ?? 0] ?? preset.tools[0])
+    : null
   const b = Number.isFinite(preset?.bed) ? Math.round(preset.bed) : null
+  if (ext == null && b == null) return
+
   if (isToolchanger.value) {
-    if (b != null) await props.send({ action: 'temperature', heater: 'heater_bed', target: b })
-    if (ext != null) {
-      if (allTools.value && !moving.value) {
-        await props.send({ action: 'temperature_all', target: ext })
-      } else {
-        const activeId = Number.isInteger(props.status?.active) && props.status.active >= 0 ? props.status.active : 0
-        await props.send({ action: 'temperature', heater: activeId ? `extruder${activeId}` : 'extruder', target: ext })
-      }
+    if (allTools.value) {
+      if (moving.value) return
+      const payload = { action: 'preheat', allTools: true }
+      if (ext != null) payload.extruder = ext
+      if (b != null) payload.bed = b
+      await props.send(payload)
+      return
     }
+    // Single-tool preheat on 6-TC: only heat active mounted tool (never silently heat parked T0 when shuttle empty!)
+    const payload = { action: 'preheat' }
+    if (ext != null && activeId != null) {
+      payload.extruder = ext
+      payload.tool = activeId
+    }
+    if (b != null) payload.bed = b
+    if (payload.extruder == null && payload.bed == null) return
+    await props.send(payload)
     return
   }
+
   const payload = { action: 'preheat' }
   if (ext != null) payload.extruder = ext
   if (b != null) payload.bed = b
   await props.send(payload)
 }
+
+function handleCooldownAll() {
+  if (!enabled.value || isPrinting.value) return
+  if (isPaused.value && !confirmCooldown.value) {
+    confirmCooldown.value = true
+    clearTimeout(cooldownTimer)
+    cooldownTimer = setTimeout(resetCooldownConfirm, 5000)
+    return
+  }
+  resetCooldownConfirm()
+  props.send({ action: 'heaters_off' })
+}
 </script>
 
 <template>
   <section class="touch-heat-view" :aria-label="t('Heizen')">
+    <div v-if="allTools && isToolchanger" class="touch-all-tools-banner">
+      <Layers :size="15" />
+      <span>{{ t('Alle-Tools-Modus aktiv · Tippen setzt T0–T{0} gemeinsam', [Math.max(0, tools.length - 1)]) }}</span>
+    </div>
+
     <div class="touch-heat-top">
       <div class="touch-heat-cards" :class="{ multi: isToolchanger }">
         <button
@@ -171,8 +218,14 @@ async function applyPreset(preset) {
           :key="tool.id"
           type="button"
           class="touch-heater-tile"
-          :class="[heatClass(tool), { mounted: isToolchanger && online && tool.detected }]"
-          :disabled="!enabled"
+          :class="[
+            heatClass(tool),
+            {
+              mounted: isToolchanger && online && tool.detected,
+              'all-armed': isToolchanger && allTools && !moving,
+            },
+          ]"
+          :disabled="!enabled || (isToolchanger && allTools && moving)"
           @click="editTool(tool.id)"
         >
           <span class="touch-heater-label">
@@ -180,6 +233,9 @@ async function applyPreset(preset) {
           </span>
           <strong class="touch-heater-temp">{{ number(tool.temperature, 1) }}°</strong>
           <small class="touch-heater-target">{{ tool.target > 0 ? `→ ${Math.round(tool.target)}°C` : t('Aus') }}</small>
+          <div class="touch-tile-pwm">
+            <div class="touch-tile-pwm-fill" :style="{ width: `${Math.round((tool.power ?? 0) * 100)}%` }" />
+          </div>
         </button>
 
         <button
@@ -192,6 +248,9 @@ async function applyPreset(preset) {
           <span class="touch-heater-label"><Thermometer :size="14" />{{ t('Druckbett') }}</span>
           <strong class="touch-heater-temp">{{ number(bed.temperature, 1) }}°</strong>
           <small class="touch-heater-target">{{ bed.target > 0 ? `→ ${Math.round(bed.target)}°C` : t('Aus') }}</small>
+          <div class="touch-tile-pwm">
+            <div class="touch-tile-pwm-fill" :style="{ width: `${Math.round((bed.power ?? 0) * 100)}%` }" />
+          </div>
         </button>
 
         <button
@@ -230,9 +289,10 @@ async function applyPreset(preset) {
         class="touch-btn"
         :class="allTools ? 'touch-btn-accent' : 'touch-btn-surface'"
         :aria-pressed="allTools"
+        :disabled="moving"
         @click="allTools = !allTools"
       >
-        {{ t('Alle Tools') }}
+        <Layers :size="16" />{{ t('Alle Tools') }}
       </button>
 
       <button
@@ -240,7 +300,7 @@ async function applyPreset(preset) {
         :key="preset.name"
         type="button"
         class="touch-btn touch-btn-surface"
-        :disabled="!enabled"
+        :disabled="!enabled || isPrinting"
         @click="applyPreset(preset)"
       >
         <strong>{{ preset.name }}</strong>
@@ -249,11 +309,12 @@ async function applyPreset(preset) {
 
       <button
         type="button"
-        class="touch-btn touch-btn-danger-soft"
+        class="touch-btn"
+        :class="confirmCooldown ? 'touch-btn-amber' : 'touch-btn-danger-soft'"
         :disabled="!enabled || isPrinting"
-        @click="send({ action: 'heaters_off' })"
+        @click="handleCooldownAll"
       >
-        <Snowflake :size="17" />{{ t('Alle aus') }}
+        <Snowflake :size="17" />{{ confirmCooldown ? t('Wirklich?') : t('Alle aus') }}
       </button>
     </div>
   </section>

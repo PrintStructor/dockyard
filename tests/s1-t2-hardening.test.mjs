@@ -12,6 +12,7 @@ import { createLiveFeed, createPromptParser } from '../server/live.mjs'
 import { createSettingsStore } from '../server/settings.mjs'
 import { createPrinterRuntime } from '../server/printer.mjs'
 import { createBacklightController } from '../server/backlight.mjs'
+import { computeDimScrimOpacity } from '../src/touch/touch-config.mjs'
 
 function tcReadyRaw(overrides = {}) {
   return {
@@ -485,11 +486,27 @@ test('T2 Hardware DSI Backlight controller: reads/writes mock sysfs brightness &
     const off = await ctrl.setState({ power: 'off' })
     assert.equal(off.power, 'off')
     assert.equal((await readFile(path.join(devDir, 'bl_power'), 'utf8')).trim(), '1')
+    assert.equal((await readFile(path.join(devDir, 'brightness'), 'utf8')).trim(), '0')
 
     const on = await ctrl.setState({ power: 'on' })
     assert.equal(on.power, 'on')
     assert.equal((await readFile(path.join(devDir, 'bl_power'), 'utf8')).trim(), '0')
+    assert.equal((await readFile(path.join(devDir, 'brightness'), 'utf8')).trim(), '51')
+
+    // Binary backlight (max_brightness=1) never truncates nonzero brightness to 0
+    await writeFile(path.join(devDir, 'max_brightness'), '1\n')
+    const binOn = await ctrl.setState({ brightness: 15, power: 'on' })
+    assert.equal(binOn.raw, 1)
+    assert.equal((await readFile(path.join(devDir, 'brightness'), 'utf8')).trim(), '1')
   } finally {
     await rm(dir, { recursive: true, force: true })
   }
+
+  // Software dimming scrim covers non-PWM DSI panels cleanly without double-dimming PWM or sleeping views
+  assert.equal(computeDimScrimOpacity(100), 0)
+  assert.ok(computeDimScrimOpacity(70) > 0.2 && computeDimScrimOpacity(70) < 0.35)
+  assert.ok(computeDimScrimOpacity(40) > 0.45 && computeDimScrimOpacity(40) < 0.65)
+  assert.ok(computeDimScrimOpacity(15) >= 0.7 && computeDimScrimOpacity(15) <= 0.78)
+  assert.equal(computeDimScrimOpacity(15, { useHardwarePwm: true }), 0)
+  assert.equal(computeDimScrimOpacity(15, { sleeping: true }), 0)
 })

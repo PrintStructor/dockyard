@@ -120,10 +120,16 @@ chown "$TARGET_USER:$TARGET_GROUP" "$ENV_FILE"
 
 echo "==> Installiere DSI-Backlight udev-Regel (video-Gruppe) …"
 cat > /etc/udev/rules.d/99-dockyard-backlight.rules <<'EOF'
-SUBSYSTEM=="backlight", ACTION=="add", RUN+="/bin/chgrp video /sys/class/backlight/%k/brightness /sys/class/backlight/%k/bl_power", RUN+="/bin/chmod g+w /sys/class/backlight/%k/brightness /sys/class/backlight/%k/bl_power"
+SUBSYSTEM=="backlight", ACTION=="add|change", RUN+="/bin/chgrp video /sys/class/backlight/%k/brightness /sys/class/backlight/%k/bl_power", RUN+="/bin/chmod g+w /sys/class/backlight/%k/brightness /sys/class/backlight/%k/bl_power"
 EOF
 udevadm control --reload-rules 2>/dev/null || true
-udevadm trigger --subsystem-match=backlight 2>/dev/null || true
+udevadm trigger --action=change --subsystem-match=backlight 2>/dev/null || true
+for bl_file in /sys/class/backlight/*/brightness /sys/class/backlight/*/bl_power; do
+  if [[ -e "$bl_file" ]]; then
+    chgrp video "$bl_file" 2>/dev/null || true
+    chmod g+w "$bl_file" 2>/dev/null || true
+  fi
+done
 
 echo "==> Installiere $SERVICE_PATH …"
 cat > "$SERVICE_PATH" <<EOF

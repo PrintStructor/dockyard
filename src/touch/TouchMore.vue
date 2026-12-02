@@ -32,10 +32,21 @@ const props = defineProps({
   locked: { type: Boolean, default: false },
   canWrite: { type: Boolean, default: true },
   backlight: { type: Object, default: null },
+  displayBrightness: { type: Number, default: 100 },
+  brightnessMode: { type: String, default: 'soft' },
   nightDim: { type: Boolean, default: false },
 })
 
-const emit = defineEmits(['sleep', 'exit-desktop', 'refresh', 'toast', 'open-numpad', 'set-backlight', 'toggle-night-dim'])
+const emit = defineEmits([
+  'sleep',
+  'exit-desktop',
+  'refresh',
+  'toast',
+  'open-numpad',
+  'set-brightness',
+  'set-brightness-mode',
+  'toggle-night-dim',
+])
 
 const subtab = ref('macros') // 'macros' | 'devices' | 'calibrate' | 'system'
 const macroPage = ref(0)
@@ -448,19 +459,37 @@ const hostTempPills = computed(() => {
 
     <!-- SUBTAB 4: SYSTEM, BACKLIGHT, POWER & DISPLAY -->
     <div v-else class="touch-system-scroll">
-      <div v-if="hostTempPills.length || backlight?.available" class="touch-system-top-strip">
-        <div v-if="backlight?.available && backlight?.writable" class="touch-backlight-row">
-          <span class="touch-field-lbl"><Sun :size="13" />{{ t('Display-Helligkeit') }}</span>
-          <div class="touch-chip-row">
+      <div class="touch-system-top-strip">
+        <div class="touch-backlight-row">
+          <span class="touch-field-lbl"><Sun :size="13" />{{ t('Helligkeit') }}</span>
+          <div class="touch-chip-row touch-brightness-chips">
             <button
               v-for="lvl in BRIGHTNESS_STEPS"
               :key="lvl"
               type="button"
               class="touch-chip"
-              :aria-pressed="backlight.brightness != null && Math.abs(backlight.brightness - lvl) <= 8"
-              @click="emit('set-backlight', { brightness: lvl, power: 'on' })"
+              :aria-pressed="Math.abs(displayBrightness - lvl) <= 8"
+              @click="emit('set-brightness', lvl)"
             >
               {{ lvl }}%
+            </button>
+          </div>
+          <div v-if="backlight?.available && backlight?.writable" class="touch-dim-mode-group" role="group" :aria-label="t('Dimm-Modus')">
+            <button
+              type="button"
+              class="touch-chip touch-dim-mode-btn"
+              :aria-pressed="brightnessMode !== 'hw'"
+              @click="emit('set-brightness-mode', 'soft')"
+            >
+              Soft
+            </button>
+            <button
+              type="button"
+              class="touch-chip touch-dim-mode-btn"
+              :aria-pressed="brightnessMode === 'hw'"
+              @click="emit('set-brightness-mode', 'hw')"
+            >
+              PWM
             </button>
           </div>
         </div>

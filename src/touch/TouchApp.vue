@@ -33,7 +33,7 @@ import TouchPrint from './TouchPrint.vue'
 import TouchMore from './TouchMore.vue'
 import TouchNumpad from './TouchNumpad.vue'
 import TouchScreensaver from './TouchScreensaver.vue'
-import { resolveTouchConfig, withPrinterParam, buildDesktopExitUrl } from './touch-config.mjs'
+import { resolveTouchConfig, withPrinterParam, buildDesktopExitUrl, computeDimScrimOpacity } from './touch-config.mjs'
 
 const touchConfig = resolveTouchConfig(typeof globalThis.location !== 'undefined' ? globalThis.location.search : '')
 if (touchConfig.lang) setLanguage(touchConfig.lang)
@@ -49,23 +49,62 @@ const printerPickerOpen = ref(false)
 const localToast = ref(null)
 let localToastTimer = null
 
-// Backlight & Night-Dim state
+// Backlight, Software Dimming & Night-Dim state (persisted across kiosk reloads)
+const BRIGHTNESS_STORAGE_KEY = 'dockyard.touch.brightness'
+const BRIGHTNESS_MODE_KEY = 'dockyard.touch.brightnessMode'
+
+function readStoredBrightness() {
+  try {
+    const raw = Number(globalThis.localStorage?.getItem(BRIGHTNESS_STORAGE_KEY))
+    if (Number.isFinite(raw) && raw >= 15 && raw <= 100) return Math.round(raw)
+  } catch {}
+  return 100
+}
+
+function readStoredBrightnessMode() {
+  try {
+    const raw = String(globalThis.localStorage?.getItem(BRIGHTNESS_MODE_KEY) || '')
+    if (raw === 'hw' || raw === 'soft') return raw
+  } catch {}
+  return 'soft'
+}
+
 const backlightState = ref({ available: false, writable: false, brightness: null, power: null })
+const displayBrightness = ref(readStoredBrightness())
+const brightnessMode = ref(readStoredBrightnessMode()) // 'soft' (universal black scrim) | 'hw' (sysfs DSI-PWM)
 const nightDim = ref(false)
+let brightnessBeforeNightDim = 100
+
+const effectiveBrightness = computed(() => (nightDim.value ? 15 : displayBrightness.value))
+const usingHardwarePwm = computed(
+  () => brightnessMode.value === 'hw' && Boolean(backlightState.value?.available && backlightState.value?.writable),
+)
 
 async function loadBacklight() {
   try {
     const res = await fetch('/api/system/backlight', { signal: AbortSignal.timeout(4000) })
     if (!res.ok) return
     const data = await res.json().catch(() => null)
-    if (data && typeof data === 'object') backlightState.value = data
+    if (data && typeof data === 'object') {
+      backlightState.value = data
+      if (data.available && data.writable) {
+        if (brightnessMode.value === 'hw') {
+          if (data.power !== 'on' || data.brightness === 0) {
+            applyBacklight({ brightness: effectiveBrightness.value, power: 'on' })
+          }
+        } else if (data.power !== 'on' || (data.brightness != null && data.brightness < 100)) {
+          // Keep panel LED at 100% while awake in Soft-Dim mode so PWM panels never double-dim.
+          applyBacklight({ brightness: 100, power: 'on' })
+        }
+      }
+    }
   } catch {
     // Backlight sysfs is optional (e.g. non-Pi hosts).
   }
 }
 
-async function applyBacklight(patch) {
-  if (!backlightState.value?.available || !backlightState.value?.writable) return
+async function applyBacklight(patch, { notifyError = false } = {}) {
+  if (!backlightState.value?.available || !backlightState.value?.writable) return false
   try {
     const res = await fetch('/api/system/backlight', {
       method: 'POST',
@@ -73,18 +112,72 @@ async function applyBacklight(patch) {
       body: JSON.stringify(patch),
       signal: AbortSignal.timeout(4000),
     })
-    if (!res.ok) return
     const data = await res.json().catch(() => null)
+    if (!res.ok) {
+      if (notifyError) {
+        showLocalToast({ ok: false, message: data?.error || t('Backlight konnte nicht geändert werden.') })
+      }
+      return false
+    }
     if (data && typeof data === 'object') backlightState.value = data
+    return true
   } catch {
-    // Non-fatal; software dim still applies.
+    if (notifyError) {
+      showLocalToast({ ok: false, message: t('Backlight konnte nicht geändert werden.') })
+    }
+    return false
+  }
+}
+
+function saveBrightnessPref(value) {
+  try {
+    globalThis.localStorage?.setItem(BRIGHTNESS_STORAGE_KEY, String(value))
+  } catch {}
+}
+
+function setDisplayBrightness(level) {
+  const next = Math.max(15, Math.min(100, Math.round(Number(level) || 100)))
+  displayBrightness.value = next
+  saveBrightnessPref(next)
+  if (next > 15) nightDim.value = false
+  if (usingHardwarePwm.value) {
+    applyBacklight({ brightness: next, power: 'on' }, { notifyError: true })
+  } else if (
+    backlightState.value?.available &&
+    backlightState.value?.writable &&
+    (backlightState.value.power !== 'on' || (backlightState.value.brightness ?? 100) < 100)
+  ) {
+    applyBacklight({ brightness: 100, power: 'on' })
+  }
+}
+
+function setBrightnessMode(mode) {
+  const next = mode === 'hw' ? 'hw' : 'soft'
+  brightnessMode.value = next
+  try {
+    globalThis.localStorage?.setItem(BRIGHTNESS_MODE_KEY, next)
+  } catch {}
+  if (backlightState.value?.available && backlightState.value?.writable) {
+    applyBacklight(
+      { brightness: next === 'hw' ? effectiveBrightness.value : 100, power: 'on' },
+      { notifyError: next === 'hw' },
+    )
   }
 }
 
 function toggleNightDim() {
-  nightDim.value = !nightDim.value
-  if (backlightState.value?.available && backlightState.value?.writable) {
-    applyBacklight({ brightness: nightDim.value ? 15 : 85, power: 'on' })
+  if (!nightDim.value) {
+    brightnessBeforeNightDim = displayBrightness.value > 15 ? displayBrightness.value : 100
+    nightDim.value = true
+  } else {
+    nightDim.value = false
+    if (displayBrightness.value <= 15) {
+      displayBrightness.value = brightnessBeforeNightDim
+      saveBrightnessPref(brightnessBeforeNightDim)
+    }
+  }
+  if (usingHardwarePwm.value) {
+    applyBacklight({ brightness: effectiveBrightness.value, power: 'on' }, { notifyError: true })
   }
 }
 
@@ -465,6 +558,13 @@ let idleCheckTimer = null
 let wakeShieldTimer = null
 let clockTickCount = 0
 
+const dimScrimOpacity = computed(() =>
+  computeDimScrimOpacity(effectiveBrightness.value, {
+    sleeping: sleeping.value,
+    useHardwarePwm: usingHardwarePwm.value,
+  }),
+)
+
 function markActivity() {
   lastActivityAt = Date.now()
 }
@@ -474,9 +574,13 @@ function triggerSleep() {
   closeNumpad()
   printerPickerOpen.value = false
   sleeping.value = true
-  // Hardware backlight: turn off when idle; dim to 15% if sleeping during an active print
+  // Hardware backlight: cut power when idle; dim in PWM mode if sleeping during an active print
   if (backlightState.value?.available && backlightState.value?.writable) {
-    applyBacklight(isPrintActive.value ? { brightness: 15, power: 'on' } : { power: 'off' })
+    if (!isPrintActive.value) {
+      applyBacklight({ power: 'off' })
+    } else if (usingHardwarePwm.value) {
+      applyBacklight({ brightness: 15, power: 'on' })
+    }
   }
 }
 
@@ -485,7 +589,7 @@ function wakeFromScreensaver(useGuard = true) {
   sleeping.value = false
   lastActivityAt = Date.now()
   if (backlightState.value?.available && backlightState.value?.writable) {
-    applyBacklight({ brightness: nightDim.value ? 15 : 85, power: 'on' })
+    applyBacklight({ brightness: usingHardwarePwm.value ? effectiveBrightness.value : 100, power: 'on' })
   }
   if (useGuard) {
     wakeShieldActive.value = true
@@ -550,7 +654,7 @@ const topStatusText = computed(() => {
 <template>
   <div
     class="touch-shell"
-    :class="{ 'hide-cursor': touchConfig.hideCursor, 'night-dim': nightDim && !sleeping }"
+    :class="{ 'hide-cursor': touchConfig.hideCursor }"
     :style="activeThemeVars"
     @pointerdown.capture="markActivity"
     @keydown.capture="markActivity"
@@ -801,13 +905,16 @@ const topStatusText = computed(() => {
             :locked="touchConfig.locked"
             :can-write="canWrite"
             :backlight="backlightState"
+            :display-brightness="effectiveBrightness"
+            :brightness-mode="brightnessMode"
             :night-dim="nightDim"
             @sleep="triggerSleep"
             @exit-desktop="exitToDesktop"
             @refresh="refresh"
             @toast="showLocalToast"
             @open-numpad="openNumpad"
-            @set-backlight="applyBacklight"
+            @set-brightness="setDisplayBrightness"
+            @set-brightness-mode="setBrightnessMode"
             @toggle-night-dim="toggleNightDim"
           />
         </template>
@@ -960,6 +1067,14 @@ const topStatusText = computed(() => {
       :busy="pending"
       @action="gcode => send({ action: 'prompt_action', gcode })"
       @dismiss="send({ action: 'prompt_action', dismiss: true })"
+    />
+
+    <!-- FULL-VIEWPORT SOFTWARE DIMMING SCRIM (universal across all DSI/HDMI displays, never blocks touch) -->
+    <div
+      v-if="dimScrimOpacity > 0"
+      class="touch-dim-scrim"
+      :style="{ opacity: dimScrimOpacity }"
+      aria-hidden="true"
     />
 
     <!-- SCREENSAVER (mounted ONLY while sleeping -> zero background timers when awake!) -->

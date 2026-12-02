@@ -77,3 +77,12 @@ export function buildDesktopExitUrl(href = '/') {
     return '/'
   }
 }
+
+export function computeDimScrimOpacity(percent, { sleeping = false, useHardwarePwm = false } = {}) {
+  if (sleeping || useHardwarePwm) return 0
+  const numeric = Number(percent)
+  if (!Number.isFinite(numeric)) return 0
+  const clamped = Math.max(10, Math.min(100, numeric))
+  if (clamped >= 99) return 0
+  return Math.min(0.78, Number((((100 - clamped) / 85) * 0.76).toFixed(2)))
+}

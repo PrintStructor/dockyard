@@ -26,13 +26,13 @@ export function createBacklightController({ rootDir = DEFAULT_BACKLIGHT_ROOT } =
         if (!Number.isInteger(raw) || raw < 0) continue
 
         let hasPowerFile = false
-        let power = raw > 0 ? 'on' : 'off'
+        let blPowerOff = false
         try {
           const rawPower = await readFile(path.join(dir, 'bl_power'), 'utf8')
           const pVal = Number.parseInt(rawPower.trim(), 10)
           if (Number.isInteger(pVal)) {
             hasPowerFile = true
-            power = pVal === 0 ? 'on' : 'off'
+            blPowerOff = pVal !== 0
           }
         } catch {
           // Optional sysfs file on some DSI drivers.
@@ -46,6 +46,17 @@ export function createBacklightController({ rootDir = DEFAULT_BACKLIGHT_ROOT } =
           writable = false
         }
 
+        let blPowerWritable = false
+        if (hasPowerFile) {
+          try {
+            await access(path.join(dir, 'bl_power'), fsConstants.W_OK)
+            blPowerWritable = true
+          } catch {
+            blPowerWritable = false
+          }
+        }
+
+        const power = blPowerOff || raw === 0 ? 'off' : 'on'
         const brightness = Math.max(0, Math.min(100, Math.round((raw / max) * 100)))
         if (brightness > 0) lastNonZeroBrightness = brightness
 
@@ -57,6 +68,7 @@ export function createBacklightController({ rootDir = DEFAULT_BACKLIGHT_ROOT } =
           brightness,
           power,
           hasPowerFile,
+          blPowerWritable,
           writable,
         }
       } catch {
@@ -82,6 +94,7 @@ export function createBacklightController({ rootDir = DEFAULT_BACKLIGHT_ROOT } =
     return {
       available: true,
       writable: dev.writable,
+      blPowerWritable: dev.blPowerWritable,
       device: dev.device,
       brightness: dev.brightness,
       raw: dev.raw,
@@ -127,14 +140,15 @@ export function createBacklightController({ rootDir = DEFAULT_BACKLIGHT_ROOT } =
 
     if (power === 'off') {
       if (dev.brightness > 0) lastNonZeroBrightness = dev.brightness
+      // Write brightness=0 AND bl_power=1 (best-effort) so both brightness-only panels
+      // and Pi 5 / DSI panels that keep LED glowing at brightness=0 power down cleanly.
+      await writeFile(path.join(dev.dir, 'brightness'), '0\n', 'utf8')
       if (dev.hasPowerFile) {
         try {
           await writeFile(path.join(dev.dir, 'bl_power'), '1\n', 'utf8')
         } catch {
-          await writeFile(path.join(dev.dir, 'brightness'), '0\n', 'utf8')
+          // Non-fatal if bl_power is read-only.
         }
-      } else {
-        await writeFile(path.join(dev.dir, 'brightness'), '0\n', 'utf8')
       }
     } else {
       if (power === 'on' && dev.hasPowerFile) {
@@ -145,7 +159,8 @@ export function createBacklightController({ rootDir = DEFAULT_BACKLIGHT_ROOT } =
         }
       }
       if (targetPercent !== undefined) {
-        const nextRaw = Math.max(0, Math.min(dev.max, Math.round((targetPercent / 100) * dev.max)))
+        const scaled = Math.round((targetPercent / 100) * dev.max)
+        const nextRaw = targetPercent > 0 ? Math.max(1, Math.min(dev.max, scaled)) : 0
         if (targetPercent > 0) lastNonZeroBrightness = targetPercent
         await writeFile(path.join(dev.dir, 'brightness'), `${nextRaw}\n`, 'utf8')
       } else if (power === 'on' && dev.raw === 0) {

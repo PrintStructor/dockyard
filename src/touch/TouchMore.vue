@@ -17,6 +17,7 @@ import {
   Play,
   X,
   Cpu,
+  Clock,
 } from '@lucide/vue'
 import { t, language, setLanguage } from '../i18n.mjs'
 import { ledProfiles } from '../aux-action-state.mjs'
@@ -34,6 +35,7 @@ const props = defineProps({
   backlight: { type: Object, default: null },
   displayBrightness: { type: Number, default: 100 },
   brightnessMode: { type: String, default: 'soft' },
+  sleepBacklightOff: { type: Boolean, default: false },
   nightDim: { type: Boolean, default: false },
 })
 
@@ -45,6 +47,7 @@ const emit = defineEmits([
   'open-numpad',
   'set-brightness',
   'set-brightness-mode',
+  'toggle-sleep-backlight-off',
   'toggle-night-dim',
 ])
 
@@ -591,6 +594,18 @@ const hostTempPills = computed(() => {
 
         <button type="button" class="touch-btn touch-btn-lg touch-btn-surface" @click="emit('sleep')">
           <Moon :size="18" />{{ t('Standby') }}
+        </button>
+
+        <button
+          v-if="backlight?.available && backlight?.writable"
+          type="button"
+          class="touch-btn touch-btn-lg"
+          :class="sleepBacklightOff ? 'touch-btn-amber' : 'touch-btn-surface'"
+          @click="emit('toggle-sleep-backlight-off')"
+        >
+          <Clock v-if="!sleepBacklightOff" :size="18" />
+          <Power v-else :size="18" />
+          {{ sleepBacklightOff ? t('Standby: Aus') : t('Standby: Uhr') }}
         </button>
 
         <button

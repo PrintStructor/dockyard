@@ -502,11 +502,13 @@ test('T2 Hardware DSI Backlight controller: reads/writes mock sysfs brightness &
     await rm(dir, { recursive: true, force: true })
   }
 
-  // Software dimming scrim covers non-PWM DSI panels cleanly without double-dimming PWM or sleeping views
+  // Software dimming scrim covers non-PWM DSI panels cleanly and gently dims clock screensaver
   assert.equal(computeDimScrimOpacity(100), 0)
   assert.ok(computeDimScrimOpacity(70) > 0.2 && computeDimScrimOpacity(70) < 0.35)
   assert.ok(computeDimScrimOpacity(40) > 0.45 && computeDimScrimOpacity(40) < 0.65)
   assert.ok(computeDimScrimOpacity(15) >= 0.7 && computeDimScrimOpacity(15) <= 0.78)
   assert.equal(computeDimScrimOpacity(15, { useHardwarePwm: true }), 0)
-  assert.equal(computeDimScrimOpacity(15, { sleeping: true }), 0)
+  assert.equal(computeDimScrimOpacity(100, { sleeping: true }), 0.32)
+  assert.ok(computeDimScrimOpacity(15, { sleeping: true }) >= 0.7)
+  assert.equal(computeDimScrimOpacity(15, { sleeping: true, useHardwarePwm: true }), 0)
 })

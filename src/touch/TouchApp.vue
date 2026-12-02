@@ -52,6 +52,7 @@ let localToastTimer = null
 // Backlight, Software Dimming & Night-Dim state (persisted across kiosk reloads)
 const BRIGHTNESS_STORAGE_KEY = 'dockyard.touch.brightness'
 const BRIGHTNESS_MODE_KEY = 'dockyard.touch.brightnessMode'
+const SLEEP_BACKLIGHT_OFF_KEY = 'dockyard.touch.sleepBacklightOff'
 
 function readStoredBrightness() {
   try {
@@ -69,9 +70,17 @@ function readStoredBrightnessMode() {
   return 'soft'
 }
 
+function readStoredSleepBacklightOff() {
+  try {
+    return globalThis.localStorage?.getItem(SLEEP_BACKLIGHT_OFF_KEY) === '1'
+  } catch {}
+  return false
+}
+
 const backlightState = ref({ available: false, writable: false, brightness: null, power: null })
 const displayBrightness = ref(readStoredBrightness())
 const brightnessMode = ref(readStoredBrightnessMode()) // 'soft' (universal black scrim) | 'hw' (sysfs DSI-PWM)
+const sleepBacklightOff = ref(readStoredSleepBacklightOff()) // false = keep clock screensaver visible; true = cut DSI LED in idle standby
 const nightDim = ref(false)
 let brightnessBeforeNightDim = 100
 
@@ -163,6 +172,13 @@ function setBrightnessMode(mode) {
       { notifyError: next === 'hw' },
     )
   }
+}
+
+function toggleSleepBacklightOff() {
+  sleepBacklightOff.value = !sleepBacklightOff.value
+  try {
+    globalThis.localStorage?.setItem(SLEEP_BACKLIGHT_OFF_KEY, sleepBacklightOff.value ? '1' : '0')
+  } catch {}
 }
 
 function toggleNightDim() {
@@ -574,9 +590,10 @@ function triggerSleep() {
   closeNumpad()
   printerPickerOpen.value = false
   sleeping.value = true
-  // Hardware backlight: cut power when idle; dim in PWM mode if sleeping during an active print
+  // Hardware backlight: by default keep backlight ON so the clock screensaver stays visible!
+  // Only cut DSI LED power when user explicitly enables "Standby: Aus" (and no print is running).
   if (backlightState.value?.available && backlightState.value?.writable) {
-    if (!isPrintActive.value) {
+    if (sleepBacklightOff.value && !isPrintActive.value) {
       applyBacklight({ power: 'off' })
     } else if (usingHardwarePwm.value) {
       applyBacklight({ brightness: 15, power: 'on' })
@@ -907,6 +924,7 @@ const topStatusText = computed(() => {
             :backlight="backlightState"
             :display-brightness="effectiveBrightness"
             :brightness-mode="brightnessMode"
+            :sleep-backlight-off="sleepBacklightOff"
             :night-dim="nightDim"
             @sleep="triggerSleep"
             @exit-desktop="exitToDesktop"
@@ -915,6 +933,7 @@ const topStatusText = computed(() => {
             @open-numpad="openNumpad"
             @set-brightness="setDisplayBrightness"
             @set-brightness-mode="setBrightnessMode"
+            @toggle-sleep-backlight-off="toggleSleepBacklightOff"
             @toggle-night-dim="toggleNightDim"
           />
         </template>

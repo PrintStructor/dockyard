@@ -1791,5 +1791,7 @@
   "Ein Druck läuft bereits oder ist pausiert.": "A print is already running or paused.",
   "DSI-Backlight ist nicht beschreibbar (udev-Regel / video-Gruppe prüfen).": "DSI backlight is not writable (check udev rule / video group).",
   "Backlight konnte nicht geändert werden.": "Could not change backlight.",
-  "Dimm-Modus": "Dimming mode"
+  "Dimm-Modus": "Dimming mode",
+  "Standby: Uhr": "Standby: Clock",
+  "Standby: Aus": "Standby: Off"
 }

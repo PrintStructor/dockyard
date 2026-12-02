@@ -82,6 +82,7 @@ fi
 exec "$CHROMIUM_BIN" \
   --user-data-dir="$PROFILE_DIR" \
   --kiosk \
+  --start-fullscreen \
   --noerrdialogs \
   --disable-infobars \
   --disable-pinch \
@@ -91,6 +92,7 @@ exec "$CHROMIUM_BIN" \
   --no-first-run \
   --fast \
   --fast-start \
+  --force-device-scale-factor=1 \
   --check-for-update-interval=31536000 \
   --autoplay-policy=no-user-gesture-required \
   --window-size="${DOCKYARD_WIDTH},${DOCKYARD_HEIGHT}" \

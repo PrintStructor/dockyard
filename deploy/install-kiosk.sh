@@ -94,7 +94,7 @@ if ! command -v xset >/dev/null 2>&1; then
 fi
 
 if [[ "${#MISSING[@]}" -gt 0 ]]; then
-  apt-get update
+  apt-get update || true
   apt-get install -y --no-install-recommends "${MISSING[@]}"
 fi
 
@@ -131,7 +131,7 @@ WorkingDirectory=${APP_DIR}
 Environment=XDG_RUNTIME_DIR=/run/user/${TARGET_UID}
 UtmpIdentifier=tty7
 UtmpMode=user
-PAMName=${TARGET_USER}
+PAMName=login
 TTYPath=/dev/tty7
 TTYReset=yes
 TTYVHangup=yes

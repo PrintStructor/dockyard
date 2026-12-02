@@ -24,7 +24,7 @@ WorkingDirectory=/home/pi/dockyard
 Environment=XDG_RUNTIME_DIR=/run/user/1000
 UtmpIdentifier=tty7
 UtmpMode=user
-PAMName=pi
+PAMName=login
 TTYPath=/dev/tty7
 TTYReset=yes
 TTYVHangup=yes

@@ -765,11 +765,19 @@ async function requestOrRunExclude(name) {
       <button
         type="button"
         class="subtle-button"
-        :disabled="!canSaveZ"
+        :class="{ confirming: confirmSaveZ }"
+        :disabled="!canSaveZ || (lastSavedZ !== null && Math.abs(zOffset - lastSavedZ) < 1e-5)"
         :title="t(saveZTargetLabel)"
         @click="saveZOffset"
       >
-        <Save :size="13" />{{ t('Z-Offset übernehmen') }}
+        <Save :size="13" />
+        {{
+          lastSavedZ !== null && Math.abs(zOffset - lastSavedZ) < 1e-5
+            ? t('Für SAVE_CONFIG vorgemerkt')
+            : confirmSaveZ
+              ? t('Wirklich übernehmen?')
+              : t('Z-Offset übernehmen')
+        }}
       </button>
     </div>
 

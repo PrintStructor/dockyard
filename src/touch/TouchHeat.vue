@@ -1,6 +1,6 @@
 <script setup>
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
-import { Flame, Thermometer, Snowflake, Fan, Layers } from '@lucide/vue'
+import { Flame, Thermometer, Snowflake, Fan, Layers, X } from '@lucide/vue'
 import { t, locale } from '../i18n.mjs'
 import { heatState } from '../../server/status.mjs'
 
@@ -15,6 +15,7 @@ const props = defineProps({
 const emit = defineEmits(['open-numpad'])
 
 const allTools = ref(false)
+const presetSheetOpen = ref(false)
 const confirmCooldown = ref(false)
 let cooldownTimer = null
 
@@ -155,39 +156,110 @@ function editTempFan(sensor) {
   })
 }
 
+const chamberCap = computed(() => props.status?.capabilities?.chamberHeater ?? null)
+
+function isMixedPreset(preset) {
+  if (!Array.isArray(preset?.tools)) return false
+  const defined = preset.tools.filter(v => Number.isFinite(v))
+  if (defined.length <= 1) return false
+  const first = Math.round(defined[0])
+  return defined.some(v => Math.round(v) !== first)
+}
+
+function presetSummary(preset) {
+  const b = Number.isFinite(preset?.bed) ? `${Math.round(preset.bed)}°` : '—'
+  const c = chamberCap.value && Number.isFinite(preset?.chamber) ? ` · K${Math.round(preset.chamber)}°` : ''
+  if (isToolchanger.value && isMixedPreset(preset)) {
+    return `Mix · ${b}${c}`
+  }
+  const firstTool = Array.isArray(preset?.tools) ? preset.tools.find(v => Number.isFinite(v)) : null
+  const e = firstTool != null ? `${Math.round(firstTool)}` : '—'
+  return `${e}/${b}${c}`
+}
+
+function presetDetailLine(preset) {
+  const parts = []
+  if (isToolchanger.value && isMixedPreset(preset)) {
+    preset.tools.forEach((temp, id) => {
+      if (Number.isFinite(temp)) parts.push(`T${id} ${Math.round(temp)}°`)
+    })
+  } else {
+    const firstTool = Array.isArray(preset?.tools) ? preset.tools.find(v => Number.isFinite(v)) : null
+    if (firstTool != null) parts.push(`${isToolchanger.value ? t('Düse') : t('Extruder')} ${Math.round(firstTool)}°`)
+  }
+  if (Number.isFinite(preset?.bed)) parts.push(`${t('Bett')} ${Math.round(preset.bed)}°`)
+  if (chamberCap.value && Number.isFinite(preset?.chamber)) parts.push(`${t('Kammer')} ${Math.round(preset.chamber)}°`)
+  return parts.join(' · ')
+}
+
+const maxBarPresets = computed(() => (isToolchanger.value ? 3 : 4))
+const hasMorePresets = computed(() => (props.presets?.length ?? 0) > maxBarPresets.value)
+const barPresets = computed(() =>
+  (props.presets ?? []).slice(0, hasMorePresets.value ? maxBarPresets.value - 1 : maxBarPresets.value),
+)
+
 async function applyPreset(preset) {
   if (!enabled.value || isPrinting.value) return
+  presetSheetOpen.value = false
   const activeId = Number.isInteger(props.status?.active) && props.status.active >= 0 ? props.status.active : null
-  const ext = Number.isFinite(preset?.tools?.[activeId ?? 0] ?? preset?.tools?.[0])
-    ? Math.round(preset.tools[activeId ?? 0] ?? preset.tools[0])
-    : null
   const b = Number.isFinite(preset?.bed) ? Math.round(preset.bed) : null
-  if (ext == null && b == null) return
+  const ch =
+    chamberCap.value && Number.isFinite(preset?.chamber) && preset.chamber <= chamberCap.value.maxTemp
+      ? Math.round(preset.chamber)
+      : null
 
   if (isToolchanger.value) {
-    if (allTools.value) {
+    if (isMixedPreset(preset)) {
       if (moving.value) return
-      const payload = { action: 'preheat', allTools: true }
-      if (ext != null) payload.extruder = ext
+      const toolMap = {}
+      preset.tools.forEach((temp, id) => {
+        if (id < tools.value.length && Number.isFinite(temp)) toolMap[id] = Math.round(temp)
+      })
+      const payload = { action: 'preheat' }
+      if (Object.keys(toolMap).length) payload.tools = toolMap
       if (b != null) payload.bed = b
+      if (ch != null) payload.chamber = ch
+      if (!payload.tools && payload.bed == null && payload.chamber == null) return
       await props.send(payload)
       return
     }
-    // Single-tool preheat on 6-TC: only heat active mounted tool (never silently heat parked T0 when shuttle empty!)
+    const uniformExt = Array.isArray(preset?.tools) ? preset.tools.find(v => Number.isFinite(v)) : null
+    if (allTools.value) {
+      if (moving.value) return
+      const payload = { action: 'preheat', allTools: true }
+      if (uniformExt != null) payload.extruder = Math.round(uniformExt)
+      if (b != null) payload.bed = b
+      if (ch != null) payload.chamber = ch
+      if (payload.extruder == null && payload.bed == null && payload.chamber == null) return
+      await props.send(payload)
+      return
+    }
+    // Single-tool preheat on 6-TC: only heat active mounted tool (never silently heat parked T0 or a disabled null slot!)
+    const activeSlot =
+      activeId != null && Array.isArray(preset?.tools)
+        ? preset.tools.length > 1
+          ? preset.tools[activeId]
+          : preset.tools[0]
+        : null
+    const ext = Number.isFinite(activeSlot) ? Math.round(activeSlot) : null
     const payload = { action: 'preheat' }
     if (ext != null && activeId != null) {
       payload.extruder = ext
       payload.tool = activeId
     }
     if (b != null) payload.bed = b
-    if (payload.extruder == null && payload.bed == null) return
+    if (ch != null) payload.chamber = ch
+    if (payload.extruder == null && payload.bed == null && payload.chamber == null) return
     await props.send(payload)
     return
   }
 
+  const ext = Number.isFinite(preset?.tools?.[0]) ? Math.round(preset.tools[0]) : null
   const payload = { action: 'preheat' }
   if (ext != null) payload.extruder = ext
   if (b != null) payload.bed = b
+  if (ch != null) payload.chamber = ch
+  if (payload.extruder == null && payload.bed == null && payload.chamber == null) return
   await props.send(payload)
 }
 
@@ -296,15 +368,26 @@ function handleCooldownAll() {
       </button>
 
       <button
-        v-for="preset in presets.slice(0, isToolchanger ? 3 : 4)"
+        v-for="preset in barPresets"
         :key="preset.name"
         type="button"
         class="touch-btn touch-btn-surface"
-        :disabled="!enabled || isPrinting"
+        :disabled="!enabled || isPrinting || (isToolchanger && isMixedPreset(preset) && moving)"
         @click="applyPreset(preset)"
       >
         <strong>{{ preset.name }}</strong>
-        <small>{{ preset.tools?.[0] ?? '—' }}/{{ preset.bed ?? '—' }}°</small>
+        <small>{{ presetSummary(preset) }}</small>
+      </button>
+
+      <button
+        v-if="hasMorePresets"
+        type="button"
+        class="touch-btn touch-btn-surface"
+        :disabled="!enabled || isPrinting"
+        @click="presetSheetOpen = true"
+      >
+        <strong>{{ t('Mehr') }}</strong>
+        <small>{{ presets.length }}</small>
       </button>
 
       <button
@@ -316,6 +399,46 @@ function handleCooldownAll() {
       >
         <Snowflake :size="17" />{{ confirmCooldown ? t('Wirklich?') : t('Alle aus') }}
       </button>
+    </div>
+
+    <!-- ALL PRESETS SHEET -->
+    <div
+      v-if="presetSheetOpen"
+      class="touch-overlay"
+      role="dialog"
+      aria-modal="true"
+      :aria-label="t('Vorheiz-Presets')"
+      @click.self="presetSheetOpen = false"
+    >
+      <div class="touch-sheet touch-spool-sheet">
+        <div class="touch-sheet-head">
+          <h2><Flame :size="18" />{{ t('Vorheiz-Presets') }} ({{ presets.length }})</h2>
+          <button
+            type="button"
+            class="touch-btn touch-btn-ghost touch-btn-icon"
+            :aria-label="t('Schließen')"
+            @click="presetSheetOpen = false"
+          >
+            <X :size="20" />
+          </button>
+        </div>
+        <div class="touch-preset-sheet-grid">
+          <button
+            v-for="preset in presets"
+            :key="preset.name"
+            type="button"
+            class="touch-btn touch-btn-surface touch-preset-sheet-item"
+            :disabled="!enabled || isPrinting || (isToolchanger && isMixedPreset(preset) && moving)"
+            @click="applyPreset(preset)"
+          >
+            <span class="touch-preset-sheet-top">
+              <strong>{{ preset.name }}</strong>
+              <span v-if="isToolchanger && isMixedPreset(preset)" class="touch-pill accent">Mix</span>
+            </span>
+            <small>{{ presetDetailLine(preset) }}</small>
+          </button>
+        </div>
+      </div>
     </div>
   </section>
 </template>

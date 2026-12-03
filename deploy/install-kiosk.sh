@@ -14,7 +14,10 @@ fi
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 APP_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
-TARGET_USER="${SUDO_USER:-pi}"
+TARGET_USER="${SUDO_USER:-$(stat -c '%U' "$APP_DIR" 2>/dev/null || echo pi)}"
+if [[ -z "$TARGET_USER" || "$TARGET_USER" == "root" ]]; then
+  TARGET_USER="pi"
+fi
 TARGET_UID="$(id -u "$TARGET_USER")"
 TARGET_GROUP="$(id -gn "$TARGET_USER")"
 SERVICE_PATH="/etc/systemd/system/dockyard-kiosk.service"
@@ -119,6 +122,7 @@ EOF
 chown "$TARGET_USER:$TARGET_GROUP" "$ENV_FILE"
 
 echo "==> Installiere DSI-Backlight udev-Regel (video-Gruppe) …"
+usermod -aG video "$TARGET_USER" 2>/dev/null || true
 cat > /etc/udev/rules.d/99-dockyard-backlight.rules <<'EOF'
 SUBSYSTEM=="backlight", ACTION=="add|change", RUN+="/bin/chgrp video /sys/class/backlight/%k/brightness /sys/class/backlight/%k/bl_power", RUN+="/bin/chmod g+w /sys/class/backlight/%k/brightness /sys/class/backlight/%k/bl_power"
 EOF
@@ -157,8 +161,8 @@ TTYVHangup=yes
 TTYVTDisallocate=yes
 Nice=5
 OOMScoreAdjust=500
-MemoryHigh=384M
-MemoryMax=512M
+MemoryHigh=512M
+MemoryMax=768M
 ExecStart=/usr/bin/xinit ${SCRIPT_DIR}/start-kiosk.sh -- :0 vt7 -nocursor -nolisten tcp
 Restart=always
 RestartSec=3

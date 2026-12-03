@@ -83,6 +83,7 @@ watch(
   ([probeActive, screwsActive]) => {
     if (probeActive || screwsActive) subtab.value = 'calibrate'
   },
+  { immediate: true },
 )
 
 // Join capabilities.fans with live status.fans (exact parity with Desktop FanControl.vue — fixes blank labels & dummy fan3)
@@ -477,7 +478,12 @@ const hostTempPills = computed(() => {
               {{ lvl }}%
             </button>
           </div>
-          <div v-if="backlight?.available && backlight?.writable" class="touch-dim-mode-group" role="group" :aria-label="t('Dimm-Modus')">
+          <div
+            v-if="backlight?.available && backlight?.writable && (backlight?.max ?? 0) > 1"
+            class="touch-dim-mode-group"
+            role="group"
+            :aria-label="t('Dimm-Modus')"
+          >
             <button
               type="button"
               class="touch-chip touch-dim-mode-btn"

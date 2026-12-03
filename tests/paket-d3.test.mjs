@@ -263,11 +263,13 @@ test('Paket D3 HTTP: per-tool Spoolman assignment & Moonraker announcements list
   }
 
   const store = createSettingsStore({
-    dataDir: dir,
-    defaultPrinterUrl: 'http://127.0.0.1:7125',
-    defaultPrinterName: 'TC-D3',
+    filePath: path.join(dir, 'settings.json'),
+    env: {
+      PRINTER_URL: 'http://127.0.0.1:7125',
+      PRINTER_NAME: 'TC-D3',
+    },
   })
-  const runtime = createPrinterRuntime({ settingsStore: store, fetchImpl: fakeFetch })
+  const runtime = createPrinterRuntime({ store, fetchImpl: fakeFetch })
   const server = http.createServer((req, res) => {
     runtime.printerMiddleware(req, res, () => {
       res.statusCode = 404

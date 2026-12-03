@@ -166,7 +166,7 @@ function buttonClass(style) {
               :disabled="busy"
               @click="triggerAction(btn.gcode)"
             >
-              <Loader2 v-if="busy && activeGcode === btn.gcode" :size="14" class="spin" />
+              <Loader2 v-if="busy && activeGcode === btn.gcode" :size="14" class="spinning" />
               {{ btn.label }}
             </button>
           </div>
@@ -178,7 +178,7 @@ function buttonClass(style) {
             :disabled="busy"
             @click="triggerAction(item.gcode)"
           >
-            <Loader2 v-if="busy && activeGcode === item.gcode" :size="14" class="spin" />
+            <Loader2 v-if="busy && activeGcode === item.gcode" :size="14" class="spinning" />
             {{ item.label }}
           </button>
         </template>
@@ -193,7 +193,7 @@ function buttonClass(style) {
           :disabled="busy"
           @click="triggerAction(btn.gcode)"
         >
-          <Loader2 v-if="busy && activeGcode === btn.gcode" :size="14" class="spin" />
+          <Loader2 v-if="busy && activeGcode === btn.gcode" :size="14" class="spinning" />
           {{ btn.label }}
         </button>
       </footer>

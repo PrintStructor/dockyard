@@ -476,8 +476,28 @@ const canPreheatFromGcode = computed(
     props.status?.idleState !== 'Printing',
 )
 
+const confirmGcodePreheat = ref(false)
+let confirmGcodePreheatTimer = null
+
+function resetGcodePreheatConfirm() {
+  confirmGcodePreheat.value = false
+  clearTimeout(confirmGcodePreheatTimer)
+  confirmGcodePreheatTimer = null
+}
+
+const gcodePreheatNeedsConfirm = computed(
+  () => prePrintWarnings.value.length > 0 || usedToolsList.value.length > 1,
+)
+
 function preheatFromGcode() {
   if (!canPreheatFromGcode.value || !gcodePreheatPlan.value || !props.send) return
+  if (gcodePreheatNeedsConfirm.value && !confirmGcodePreheat.value) {
+    confirmGcodePreheat.value = true
+    clearTimeout(confirmGcodePreheatTimer)
+    confirmGcodePreheatTimer = setTimeout(resetGcodePreheatConfirm, 6000)
+    return
+  }
+  resetGcodePreheatConfirm()
   props.send(gcodePreheatPlan.value.payload)
 }
 
@@ -1615,6 +1635,7 @@ onBeforeUnmount(() => {
           :spoolman="status.spoolman"
           :online="online"
           :can-write="canWrite"
+          align-right
           @changed="emit('refresh')"
         />
       </div>
@@ -1681,12 +1702,14 @@ onBeforeUnmount(() => {
           v-if="gcodePreheatPlan && canWrite"
           type="button"
           class="subtle-button print-preheat-gcode-btn"
+          :class="{ confirming: confirmGcodePreheat }"
           :disabled="!canPreheatFromGcode"
           :title="t('Temperaturen aus G-Code vorheizen: {0}', [gcodePreheatPlan.summary])"
           @click="preheatFromGcode"
+          @keydown.esc="resetGcodePreheatConfirm"
         >
           <Flame :size="14" />
-          <span>{{ t('Aus G-Code vorheizen') }}</span>
+          <span>{{ confirmGcodePreheat ? t('Wirklich vorheizen?') : t('Aus G-Code vorheizen') }}</span>
           <small>{{ gcodePreheatPlan.summary }}</small>
         </button>
       </div>

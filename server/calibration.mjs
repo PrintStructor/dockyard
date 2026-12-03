@@ -116,6 +116,9 @@ function assertCalibrationToolchangerSafe(raw, { requireMounted = true, allowPre
   if (tc.status === 'error') {
     throw new ControlError('Toolchanger ist im Fehlerzustand. Zuerst initialisieren oder Fehler beheben.', 409)
   }
+  if (tc.status === 'changing') {
+    throw new ControlError('Werkzeugwechsel läuft gerade. Bitte warten.', 409)
+  }
   const tcCount = detectToolCount(raw)
   const detectedCount = Array.from({ length: tcCount }, (_, id) => raw[`tool T${id}`]?.detect_state === 1).filter(Boolean).length
   if (detectedCount > 1) {

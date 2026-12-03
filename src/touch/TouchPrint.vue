@@ -12,6 +12,7 @@ import {
   FolderOpen,
   History,
   ArrowUp,
+  Flame,
 } from '@lucide/vue'
 import { t, locale } from '../i18n.mjs'
 import { printControlReason } from '../print-control-state.mjs'
@@ -56,7 +57,12 @@ async function loadFiles(dir = activeFolder.value) {
     files.value = Array.isArray(data.files) ? data.files : []
     dirs.value = Array.isArray(data.dirs) ? data.dirs : []
     if (Array.isArray(data.recentJobs)) {
-      recentJobs.value = data.recentJobs.filter(j => j.fileExists)
+      const seen = new Set()
+      recentJobs.value = data.recentJobs.filter(j => {
+        if (!j?.fileExists || !j.filename || seen.has(j.filename)) return false
+        seen.add(j.filename)
+        return true
+      })
     }
     page.value = 0
   } catch (err) {
@@ -184,6 +190,12 @@ const startReason = computed(() => {
   return printControlReason(props.status, 'print_start', props.online, props.pending)
 })
 
+const normalizeMat = value =>
+  String(value ?? '')
+    .trim()
+    .toUpperCase()
+    .replace(/[^A-Z0-9]/g, '')
+
 const preflightWarnings = computed(() => {
   if (!selectedFile.value || !props.online || !props.status) return []
   const warnings = []
@@ -199,6 +211,23 @@ const preflightWarnings = computed(() => {
       if (liveTool?.filamentEnabled === true && liveTool?.filamentDetected === false) {
         warnings.push(t('Kein Filament an T{0} erkannt (für diesen Druck benötigt).', [u.id]))
       }
+      const toolSpool = props.status.spoolman?.toolSpools?.[u.id] ?? liveTool?.spool ?? null
+      if (toolSpool) {
+        if (Number.isFinite(toolSpool.remainingWeight) && Number.isFinite(u.weight) && toolSpool.remainingWeight < u.weight) {
+          warnings.push(
+            t('T{0} Spule reicht evtl. nicht ({1} g übrig, {2} g nötig).', [
+              u.id,
+              Math.round(toolSpool.remainingWeight),
+              Math.round(u.weight),
+            ]),
+          )
+        }
+        const spMat = normalizeMat(toolSpool.material)
+        const gcMat = normalizeMat(u.type)
+        if (spMat && gcMat && !spMat.includes(gcMat) && !gcMat.includes(spMat)) {
+          warnings.push(t('T{0} Material weicht ab: Spule {1}, G-Code {2}.', [u.id, toolSpool.material, u.type]))
+        }
+      }
     }
   } else {
     const spool = props.status.spoolman?.activeSpool
@@ -208,9 +237,75 @@ const preflightWarnings = computed(() => {
         t('Spule reicht evtl. nicht ({0} g übrig, {1} g nötig).', [Math.round(spool.remainingWeight), Math.round(needed)]),
       )
     }
+    const gcodeMat = usedTools.value[0]?.type || selectedMeta.value?.filamentType || ''
+    const spMat = normalizeMat(spool?.material)
+    const gcMat = normalizeMat(gcodeMat)
+    if (spMat && gcMat && !spMat.includes(gcMat) && !gcMat.includes(spMat)) {
+      warnings.push(t('Material weicht ab: Spule {0}, G-Code {1}.', [spool.material, gcodeMat]))
+    }
   }
   return warnings
 })
+
+const gcodePreheatPlan = computed(() => {
+  const meta = selectedMeta.value
+  if (!meta || !props.status) return null
+  const caps = props.status.capabilities ?? {}
+  const toolCount = caps.toolCount ?? (props.status.tools?.length || 1)
+  const toolMax = Array.isArray(caps.toolMax) ? caps.toolMax : []
+  const bedMax = caps.bedMax
+  const chamberCap = caps.chamberHeater
+
+  const toolTargets = {}
+  const defaultNozzle = Number.isFinite(meta.firstLayerExtrTemp) ? Math.round(meta.firstLayerExtrTemp) : null
+  if (usedTools.value.length > 0) {
+    for (const u of usedTools.value) {
+      if (!Number.isInteger(u.id) || u.id < 0 || u.id >= toolCount) continue
+      const temp = Number.isFinite(u.nozzleTemp) ? Math.round(u.nozzleTemp) : defaultNozzle
+      const max = toolMax[u.id]
+      if (temp != null && temp > 0 && max != null && temp <= max) {
+        toolTargets[u.id] = temp
+      }
+    }
+  } else if (defaultNozzle != null && defaultNozzle > 0 && toolMax[0] != null && defaultNozzle <= toolMax[0]) {
+    toolTargets[0] = defaultNozzle
+  }
+
+  const bedRaw = Number.isFinite(meta.firstLayerBedTemp) ? Math.round(meta.firstLayerBedTemp) : null
+  const bed = bedRaw != null && bedRaw > 0 && bedMax != null && bedRaw <= bedMax ? bedRaw : null
+  const chamberRaw = Number.isFinite(meta.chamberTemp) ? Math.round(meta.chamberTemp) : null
+  const chamber = chamberCap && chamberRaw != null && chamberRaw > 0 && chamberRaw <= chamberCap.maxTemp ? chamberRaw : null
+
+  const toolEntries = Object.entries(toolTargets)
+  if (!toolEntries.length && bed == null && chamber == null) return null
+
+  const payload = { action: 'preheat' }
+  if (toolEntries.length === 1 && toolCount === 1) {
+    payload.extruder = Number(toolEntries[0][1])
+  } else if (toolEntries.length >= 1) {
+    payload.tools = toolTargets
+  }
+  if (bed != null) payload.bed = bed
+  if (chamber != null) payload.chamber = chamber
+  return { payload }
+})
+
+const canPreheatFromGcode = computed(
+  () =>
+    Boolean(gcodePreheatPlan.value) &&
+    props.online &&
+    props.status?.klipperState === 'ready' &&
+    !props.pending &&
+    !props.status?.control?.job &&
+    !['printing', 'paused'].includes(props.status?.printState) &&
+    props.status?.idleState !== 'Printing' &&
+    !props.status?.loadWatchActive,
+)
+
+async function preheatFromGcode() {
+  if (!canPreheatFromGcode.value || !gcodePreheatPlan.value) return
+  await props.send(gcodePreheatPlan.value.payload)
+}
 
 async function startSelectedPrint() {
   if (!selectedFile.value || startReason.value) return
@@ -394,9 +489,18 @@ async function startSelectedPrint() {
           </div>
         </div>
 
-        <div class="touch-confirm-actions">
+        <div class="touch-confirm-actions" :class="{ three: Boolean(gcodePreheatPlan) }">
           <button type="button" class="touch-btn touch-btn-lg touch-btn-ghost" @click="closeConfirm">
             <X :size="18" />{{ t('Abbrechen') }}
+          </button>
+          <button
+            v-if="gcodePreheatPlan"
+            type="button"
+            class="touch-btn touch-btn-lg touch-btn-surface"
+            :disabled="!canPreheatFromGcode"
+            @click="preheatFromGcode"
+          >
+            <Flame :size="18" />{{ t('Vorheizen') }}
           </button>
           <button
             type="button"

@@ -12,6 +12,7 @@ Wants=network-online.target
 [Service]
 Type=simple
 User=pi
+SupplementaryGroups=video
 WorkingDirectory=/home/pi/dockyard
 Environment=NODE_ENV=production
 Environment=HOST=0.0.0.0

@@ -120,14 +120,35 @@ export function quickMotionReason(status, action, online = true, pending = false
     return 'Während eines Drucks, einer Pause oder laufender Befehle gesperrt.'
   }
   if (status.detectionConflict) return 'Werkzeugerkennung prüfen.'
+  if (action !== 'motors_off') {
+    if (status.toolchangerState === 'error') return 'Toolchangerfehler zuerst am Gerät prüfen.'
+    if (status.toolchangerState === 'changing') return 'Werkzeugwechsel läuft gerade. Bitte warten.'
+  }
+
+  const isTcEmptyShuttle =
+    status.isToolchanger !== false &&
+    status.active == null &&
+    !(action === 'home' && status.homingCanInitialize && status.detected != null)
 
   if (action === 'home') {
     if (status.detectionMismatch && !status.homingCanInitialize) return 'Werkzeugerkennung prüfen.'
+    if (isTcEmptyShuttle) return 'Kein Werkzeug aufgenommen. Für Z-Homing muss ein Werkzeug aktiv sein.'
+    return ''
+  }
+
+  if (action === 'home_xy') {
+    if (status.detectionMismatch && !status.homingCanInitialize) return 'Werkzeugerkennung prüfen.'
+    return ''
+  }
+
+  if (action === 'jog') {
+    if (status.detectionMismatch) return 'Werkzeugerkennung prüfen.'
     return ''
   }
 
   if (action === 'qgl') {
     if (status.detectionMismatch) return 'Werkzeugerkennung prüfen.'
+    if (isTcEmptyShuttle) return 'Kein Werkzeug aufgenommen. Für Leveling muss ein Werkzeug aktiv sein.'
     if (!status.capabilities?.qgl) return 'QGL ist nicht konfiguriert.'
     if (![...'xyz'].every(axis => status.homedAxes?.includes(axis))) return 'Zuerst alle Achsen homen.'
     return ''
@@ -135,6 +156,7 @@ export function quickMotionReason(status, action, online = true, pending = false
 
   if (action === 'z_tilt') {
     if (status.detectionMismatch) return 'Werkzeugerkennung prüfen.'
+    if (isTcEmptyShuttle) return 'Kein Werkzeug aufgenommen. Für Z-Tilt muss ein Werkzeug aktiv sein.'
     if (!status.capabilities?.zTilt) return 'Z-Tilt ist nicht konfiguriert.'
     if (![...'xyz'].every(axis => status.homedAxes?.includes(axis))) return 'Zuerst alle Achsen homen.'
     return ''
@@ -149,9 +171,9 @@ export function quickMotionReason(status, action, online = true, pending = false
 }
 
 export function quickHomeAxisReason(status, axis, online = true, pending = false) {
-  const base = quickMotionReason(status, 'home', online, pending)
-  if (base) return base
   if (!['x', 'y', 'z'].includes(axis)) return 'Ungültige Achse.'
+  const base = quickMotionReason(status, axis === 'z' ? 'home' : 'home_xy', online, pending)
+  if (base) return base
   if (axis === 'z' && !(status.homedAxes?.includes('x') && status.homedAxes?.includes('y'))) {
     return 'Zuerst XY homen.'
   }
@@ -159,7 +181,7 @@ export function quickHomeAxisReason(status, axis, online = true, pending = false
 }
 
 export function quickJogReason(status, axis, distance, online = true, pending = false) {
-  const base = quickMotionReason(status, 'motors_off', online, pending)
+  const base = quickMotionReason(status, 'jog', online, pending)
   if (base) return base
   const index = ['x', 'y', 'z'].indexOf(axis)
   if (index === -1) return 'Ungültige Achse.'
@@ -168,6 +190,7 @@ export function quickJogReason(status, axis, distance, online = true, pending = 
   const min = status.axisMinimum?.[index]
   const max = status.axisMaximum?.[index]
   if (![pos, min, max].every(Number.isFinite)) return 'Achsenposition oder Verfahrgrenzen unbekannt.'
-  if (pos + distance < min || pos + distance > max) return 'Dieser Schritt überschreitet den Verfahrbereich.'
+  const effectiveMin = axis === 'z' ? Math.max(0, min) : min
+  if (pos + distance < effectiveMin || pos + distance > max) return 'Dieser Schritt überschreitet den Verfahrbereich.'
   return ''
 }

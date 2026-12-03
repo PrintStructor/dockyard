@@ -739,17 +739,28 @@ onBeforeUnmount(() => {
               class="subtle-button single-preset-chip"
               :disabled="!presetAllowed(preset)"
               :title="
-                t('{0}: Extruder {1} °C · Bett {2} °C', [
-                  preset.name,
-                  presetExtruderTemp(preset) ?? '—',
-                  preset.bed ?? '—',
-                ])
+                chamberHeaterCap && preset.chamber != null
+                  ? t('{0}: Extruder {1} °C · Bett {2} °C · Kammer {3} °C', [
+                      preset.name,
+                      presetExtruderTemp(preset) ?? '—',
+                      preset.bed ?? '—',
+                      preset.chamber,
+                    ])
+                  : t('{0}: Extruder {1} °C · Bett {2} °C', [
+                      preset.name,
+                      presetExtruderTemp(preset) ?? '—',
+                      preset.bed ?? '—',
+                    ])
               "
               @click="applyPreheatPreset(preset)"
             >
               <strong>{{ preset.name }}</strong>
               <small>
-                {{ presetExtruderTemp(preset) ?? '—' }}/{{ preset.bed ?? '—' }}°
+                {{ presetExtruderTemp(preset) ?? '—' }}/{{ preset.bed ?? '—' }}°<template
+                  v-if="chamberHeaterCap && preset.chamber != null"
+                >
+                  · {{ preset.chamber }}°
+                </template>
               </small>
             </button>
             <button
@@ -813,7 +824,11 @@ onBeforeUnmount(() => {
           <div class="single-preset-editor-chips">
             <div v-for="preset in presets" :key="preset.name" class="single-preset-pill-item">
               <button type="button" class="subtle-button" @click="editPresetItem(preset)">
-                {{ preset.name }} · {{ presetExtruderTemp(preset) ?? '—' }}/{{ preset.bed ?? '—' }}°
+                {{ preset.name }} · {{ presetExtruderTemp(preset) ?? '—' }}/{{ preset.bed ?? '—' }}°<template
+                  v-if="chamberHeaterCap && preset.chamber != null"
+                >
+                  · K{{ preset.chamber }}°
+                </template>
               </button>
               <button
                 v-if="!['ABS', 'PLA', 'PETG'].includes(preset.name.toUpperCase())"

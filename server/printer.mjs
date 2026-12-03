@@ -1,5 +1,10 @@
 import http from 'node:http'
 import https from 'node:https'
+import os from 'node:os'
+import path from 'node:path'
+import { randomUUID } from 'node:crypto'
+import { createWriteStream, openAsBlob } from 'node:fs'
+import { unlink } from 'node:fs/promises'
 import { createMaterialsReader } from './materials.mjs'
 import { createLiveFeed } from './live.mjs'
 import { normalizeStatus, detectToolCount } from './status.mjs'
@@ -353,11 +358,14 @@ export function createPrinterRuntime({
       if (activePrinterChanged && previousPrinter?.id && activePrinter?.id && previousPrinter.id !== activePrinter.id) {
         const oldEntry = engines.get(previousPrinter.id)
         if (oldEntry) {
-          oldEntry.runtime.emitSettingsEvent({
-            ...publicSettings,
-            activePrinterChanged: true,
-            printerUrlChanged: Boolean(change.printerUrlChanged),
-          })
+          oldEntry.runtime.emitSettingsEvent(
+            {
+              ...publicSettings,
+              activePrinterChanged: true,
+              printerUrlChanged: Boolean(change.printerUrlChanged),
+            },
+            { unpinnedOnly: true },
+          )
           const moved = oldEntry.runtime.detachUnpinnedSseClients()
           if (moved.length > 0) {
             const nextEngine = getEngine(activePrinter.id)
@@ -377,7 +385,7 @@ export function createPrinterRuntime({
             activePrinterChanged: false,
             printerUrlChanged: true,
           })
-        } else if (!(activePrinterChanged && id === previousPrinter?.id)) {
+        } else {
           entry.runtime.notifySettingsChange({
             activePrinterChanged: false,
             printerUrlChanged: false,
@@ -757,7 +765,17 @@ export function createPrinterRuntime({
   let runtimeEpoch = 0
   let promptActionInFlight = false
   let sideActionTail = Promise.resolve()
+  let sideActionDepth = 0
+  let dbWriteTail = Promise.resolve()
+  let lastAppliedZOffset = null
   const releaseNotesCache = new Map()
+
+  function runSerializedDbWrite(fn) {
+    const run = () => fn()
+    const chained = dbWriteTail.then(run, run)
+    dbWriteTail = chained.catch(() => {})
+    return chained
+  }
 
   function resolveCameraTarget(id) {
     const active = getActive()
@@ -829,6 +847,7 @@ export function createPrinterRuntime({
       gcodeFileSetAt = 0
       liveCapabilityRef = { config: null, load: null, unload: null, fans: '', hasExclude: false, value: null }
       lastResult = null
+      lastAppliedZOffset = null
       if (activeUpdateJob && !activeUpdateJob.running) activeUpdateJob = null
       readMaterials.reset()
       readSpoolman.reset()
@@ -934,6 +953,7 @@ async function fetchGithubReleases(owner, repoName) {
         'User-Agent': 'dockyard-toolchanger-cockpit',
         Accept: 'application/vnd.github+json',
       },
+      redirect: 'error',
       signal: AbortSignal.timeout(6000),
     },
   )
@@ -1138,6 +1158,58 @@ async function readRawBody(
     chunks.push(buf)
   }
   return Buffer.concat(chunks)
+}
+
+async function spoolBodyToTempFile(req, max, tooLargeMessage) {
+  const declared = Number(req.headers['content-length'])
+  if (Number.isFinite(declared) && declared > max) {
+    req.resume()
+    throw new ControlError(tooLargeMessage, 413)
+  }
+  const tmpPath = path.join(os.tmpdir(), `dockyard-upload-${randomUUID()}.tmp`)
+  const ws = createWriteStream(tmpPath, { flags: 'wx', mode: 0o600 })
+  let total = 0
+  let closed = false
+  const cleanup = async () => {
+    if (!closed) {
+      closed = true
+      ws.destroy()
+    }
+    await unlink(tmpPath).catch(() => {})
+  }
+  try {
+    for await (const chunk of req) {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+      total += buf.length
+      if (total > max) {
+        throw new ControlError(tooLargeMessage, 413)
+      }
+      if (!ws.write(buf)) {
+        await new Promise((resolve, reject) => {
+          const onDrain = () => {
+            ws.off('error', onError)
+            resolve()
+          }
+          const onError = err => {
+            ws.off('drain', onDrain)
+            reject(err)
+          }
+          ws.once('drain', onDrain)
+          ws.once('error', onError)
+        })
+      }
+    }
+    await new Promise((resolve, reject) => {
+      ws.once('finish', resolve)
+      ws.once('error', reject)
+      ws.end()
+    })
+    closed = true
+    return { tmpPath, size: total }
+  } catch (err) {
+    await cleanup()
+    throw err
+  }
 }
 
 async function readJson(req, max = 64_000) {
@@ -1396,27 +1468,35 @@ async function control(input, options = {}) {
   }
 
   if (currentJob && !uncertainForActive && NON_BLOCKING_ACTIONS.has(input.action)) {
+    if (sideActionDepth >= 16) {
+      throw new ControlError('Zu viele parallele Nebenbefehle in der Warteschlange.', 429)
+    }
+    sideActionDepth += 1
     const epoch = runtimeEpoch
     const runSide = async () => {
-      if (epoch !== runtimeEpoch) {
-        throw new ControlError('Der Drucker wurde während des Befehls gewechselt.', 409)
-      }
-      const raw = await query(!configCache)
-      const sideCmd = commandFor(input, raw)
-      await executeGcodeScript({
-        printer: targetPrinterUrl,
-        script: sideCmd.body.script,
-        timeoutMs: sideCmd.timeoutMs ?? 30_000,
-        WebSocketImpl,
-      })
-      const message = successMessageFor(input.action, sideCmd.label)
-      if (epoch === runtimeEpoch) {
-        if (!lastResult || lastResult.ok) {
-          lastResult = { id: ++jobSequence, ok: true, label: sideCmd.label, message, at: new Date().toISOString() }
+      try {
+        if (epoch !== runtimeEpoch) {
+          throw new ControlError('Der Drucker wurde während des Befehls gewechselt.', 409)
         }
-        live.notify()
+        const raw = await query(!configCache)
+        const sideCmd = commandFor(input, raw)
+        await executeGcodeScript({
+          printer: targetPrinterUrl,
+          script: sideCmd.body.script,
+          timeoutMs: sideCmd.timeoutMs ?? 30_000,
+          WebSocketImpl,
+        })
+        const message = successMessageFor(input.action, sideCmd.label)
+        if (epoch === runtimeEpoch) {
+          if (!lastResult || lastResult.ok) {
+            lastResult = { id: ++jobSequence, ok: true, label: sideCmd.label, message, at: new Date().toISOString() }
+          }
+          live.notify()
+        }
+        return { message }
+      } finally {
+        sideActionDepth = Math.max(0, sideActionDepth - 1)
       }
-      return { message }
     }
     const chained = sideActionTail.then(runSide, runSide)
     sideActionTail = chained.catch(() => {})
@@ -1428,6 +1508,7 @@ async function control(input, options = {}) {
   }
 
   if (isStop) {
+    lastAppliedZOffset = null
     activeJobAbort?.abort()
     const response = await fetchUpstream(`${targetPrinterUrl}/printer/emergency_stop`, {
       method: 'POST',
@@ -1466,8 +1547,26 @@ async function control(input, options = {}) {
   currentJob = job
 
   let command
+  let preflightZOffset = null
   try {
     const raw = await query(true)
+    if (input.action === 'save_z_offset') {
+      const currentZ = Number(raw.gcode_move?.homing_origin?.[2])
+      preflightZOffset = Number.isFinite(currentZ) ? currentZ : null
+      if (raw.configfile?.save_config_pending === false) {
+        lastAppliedZOffset = null
+      } else if (
+        raw.configfile?.save_config_pending === true &&
+        lastAppliedZOffset !== null &&
+        preflightZOffset !== null &&
+        Math.abs(preflightZOffset - lastAppliedZOffset.value) < 1e-5
+      ) {
+        throw new ControlError(
+          'Dieser Z-Offset wurde bereits für SAVE_CONFIG übernommen. Zuerst speichern oder Z-Offset neu anpassen.',
+          409,
+        )
+      }
+    }
     command = commandFor(input, raw)
   } catch (error) {
     if (currentJob === job) currentJob = null
@@ -1537,6 +1636,11 @@ async function control(input, options = {}) {
 
       if (currentJob === job) currentJob = null
       if (activeJobAbort === abortController) activeJobAbort = null
+      if (input.action === 'save_z_offset' && preflightZOffset !== null) {
+        lastAppliedZOffset = { value: preflightZOffset, at: Date.now() }
+      } else if (input.action === 'save_config' || input.action === 'tune_z_offset' || command.restartsKlipper) {
+        lastAppliedZOffset = null
+      }
       const message = successMessageFor(input.action, command.label)
       lastResult = { id: job.id, ok: true, label: command.label, message, at: new Date().toISOString() }
       live.notify()
@@ -1561,6 +1665,7 @@ async function control(input, options = {}) {
         /(disconnect|restart|unterbrochen|geschlossen|beendet)/i.test(error?.message || '')
       ) {
         if (currentJob === job) currentJob = null
+        lastAppliedZOffset = null
         const message = `${command.label}: abgeschlossen — Klipper startet neu.`
         lastResult = { id: job.id, ok: true, label: command.label, message, at: new Date().toISOString() }
         live.notify()
@@ -1618,6 +1723,8 @@ function streamCamera(id, res) {
       return
     }
     res.setHeader('Content-Type', response.headers['content-type'])
+    res.setHeader('X-Content-Type-Options', 'nosniff')
+    res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox")
     res.setHeader('X-Accel-Buffering', 'no')
     res.flushHeaders()
     response.pipe(res)
@@ -1729,12 +1836,12 @@ function streamLogDownload(relPath, res) {
   res.on('close', () => upstream.destroy())
 }
 
-async function assertReadyToStartPrint() {
+async function assertReadyToStartPrint({ skipJobCheck = false } = {}) {
   const activePrinterId = getActive().id
-  if (currentJob || uncertainJobsByPrinter.get(activePrinterId)) {
+  if (!skipJobCheck && (currentJob || uncertainJobsByPrinter.get(activePrinterId))) {
     throw new ControlError('Ein Befehl läuft noch oder sein Ergebnis ist ungeklärt.', 409)
   }
-  const raw = await query(false)
+  const raw = await query(true)
   if (raw.webhooks?.state !== 'ready') {
     throw new ControlError('Klipper ist nicht bereit.', 409)
   }
@@ -1753,14 +1860,47 @@ async function assertReadyToStartPrint() {
     if (tc.status === 'error') {
       throw new ControlError('Toolchanger ist im Fehlerzustand. Zuerst initialisieren oder Fehler beheben.', 409)
     }
+    if (tc.status === 'changing') {
+      throw new ControlError('Werkzeugwechsel läuft gerade. Bitte warten.', 409)
+    }
     const tcCount = detectToolCount(raw)
     const detectedCount = Array.from({ length: tcCount }, (_, id) => raw[`tool T${id}`]?.detect_state === 1).filter(Boolean).length
     if (detectedCount > 1) {
       throw new ControlError('Mehrere Werkzeuge melden eine Verbindung. Erkennung prüfen.', 409)
     }
-    if (tc.has_detection && tc.tool_number !== tc.detected_tool_number) {
+    const coldBootUninitialized =
+      tc.status === 'uninitialized' &&
+      (tc.tool_number === -1 || tc.tool_number === null) &&
+      Number.isInteger(tc.detected_tool_number) &&
+      tc.detected_tool_number >= 0
+    if (tc.has_detection && tc.tool_number !== tc.detected_tool_number && !coldBootUninitialized) {
       throw new ControlError('Werkzeugerkennung stimmt nicht mit dem aktiven Werkzeug überein.', 409)
     }
+  }
+}
+
+async function withPrintStartLock(label, fn) {
+  const activePrinterId = getActive().id
+  if (currentJob || uncertainJobsByPrinter.get(activePrinterId)) {
+    throw new ControlError('Ein Befehl läuft noch oder sein Ergebnis ist ungeklärt.', 409)
+  }
+  const lockJob = {
+    id: ++jobSequence,
+    printerId: activePrinterId,
+    action: 'print_start',
+    label,
+    startedAt: new Date().toISOString(),
+    step: null,
+    stepIndex: 0,
+    stepTotal: 0,
+    uncertain: false,
+  }
+  currentJob = lockJob
+  try {
+    await assertReadyToStartPrint({ skipJobCheck: true })
+    return await fn()
+  } finally {
+    if (currentJob === lockJob) currentJob = null
   }
 }
 
@@ -2146,19 +2286,21 @@ function printerMiddleware(req, res, next, { unpinned = false } = {}) {
         // POST /api/spoolman/active (supports optional tool: 0..7 for per-tool toolchanger assignment)
         const payload = await readJson(req, 2048)
         if (payload?.tool !== undefined && payload?.tool !== null) {
-          const rawSnap = live.currentRaw?.() ?? null
-          const activeToolNum =
-            Number.isInteger(rawSnap?.toolchanger?.tool_number) && rawSnap.toolchanger.tool_number >= 0
-              ? rawSnap.toolchanger.tool_number
-              : 0
-          const syncGlobal = Number(payload.tool) === activeToolNum
-          const result = await setToolSpoolmanSpool(
-            printer,
-            payload.tool,
-            payload.spoolId ?? null,
-            fetchUpstream,
-            { syncGlobal },
-          )
+          const result = await runSerializedDbWrite(async () => {
+            const rawSnap = live.currentRaw?.() ?? null
+            const activeToolNum =
+              Number.isInteger(rawSnap?.toolchanger?.tool_number) && rawSnap.toolchanger.tool_number >= 0
+                ? rawSnap.toolchanger.tool_number
+                : null
+            const syncGlobal = activeToolNum !== null && Number(payload.tool) === activeToolNum
+            return setToolSpoolmanSpool(
+              printer,
+              payload.tool,
+              payload.spoolId ?? null,
+              fetchUpstream,
+              { syncGlobal },
+            )
+          })
           readSpoolman.setToolSpool(result)
           live.notify()
           return json(200, { ok: true, ...result })
@@ -3063,50 +3205,61 @@ function printerMiddleware(req, res, next, { unpinned = false } = {}) {
           } catch {
             // Keep raw dir
           }
-          const cleanDir = decodedDir.replace(/^\/+|\/+$/g, '')
+          const cleanDir = validateGcodeDir(decodedDir)
+          if (cleanDir === null) {
+            throw new ControlError('Ungültiger Zielordner für G-Code-Upload.', 400)
+          }
           const baseName = decodedName.split('/').pop()?.trim() || ''
           const fullRelPath = cleanDir ? `${cleanDir}/${baseName}` : baseName
           const validRelPath = validateGcodeFilename(fullRelPath)
           if (!validRelPath) {
             throw new ControlError('Ungültiger G-Code-Dateiname (.gcode, .gco oder .g erwartet).', 400)
           }
-          const buffer = await readRawBody(
+          const { tmpPath, size } = await spoolBodyToTempFile(
             req,
             MAX_GCODE_UPLOAD_BYTES,
             'Die G-Code-Datei überschreitet das Limit von 100 MB.',
           )
-          if (!buffer.byteLength) throw new ControlError('Die hochgeladene G-Code-Datei ist leer.', 400)
+          try {
+            if (!size) throw new ControlError('Die hochgeladene G-Code-Datei ist leer.', 400)
 
-          const form = new FormData()
-          form.append('file', new Blob([buffer], { type: 'application/octet-stream' }), baseName)
-          form.append('root', 'gcodes')
-          if (cleanDir) form.append('path', cleanDir)
-          const wantPrint = req.headers['x-gcode-print'] === '1' || parsedUrl.searchParams.get('print') === '1'
-          if (wantPrint) {
-            await assertReadyToStartPrint()
-            form.append('print', 'true')
-          }
+            const fileBlob = await openAsBlob(tmpPath, { type: 'application/octet-stream' })
+            const form = new FormData()
+            form.append('file', fileBlob, baseName)
+            form.append('root', 'gcodes')
+            if (cleanDir) form.append('path', cleanDir)
+            const wantPrint = req.headers['x-gcode-print'] === '1' || parsedUrl.searchParams.get('print') === '1'
 
-          const upRes = await fetchUpstream(`${printer}/server/files/upload`, {
-            method: 'POST',
-            body: form,
-            signal: AbortSignal.timeout(90_000),
-          })
-          const upData = await upRes.json().catch(() => ({}))
-          if (!upRes.ok) {
-            throw new ControlError(
-              upData?.error?.message || upData?.message || 'G-Code-Upload auf Moonraker fehlgeschlagen.',
-              upRes.status >= 400 && upRes.status < 500 ? upRes.status : 502,
-            )
+            const doUpload = async () => {
+              if (wantPrint) form.append('print', 'true')
+              return fetchUpstream(`${printer}/server/files/upload`, {
+                method: 'POST',
+                body: form,
+                signal: AbortSignal.timeout(90_000),
+              })
+            }
+            const upRes = wantPrint
+              ? await withPrintStartLock(`Upload & Druckstart · ${baseName}`, doUpload)
+              : await doUpload()
+
+            const upData = await upRes.json().catch(() => ({}))
+            if (!upRes.ok) {
+              throw new ControlError(
+                upData?.error?.message || upData?.message || 'G-Code-Upload auf Moonraker fehlgeschlagen.',
+                upRes.status >= 400 && upRes.status < 500 ? upRes.status : 502,
+              )
+            }
+            gcodeFileSetCache = null
+            const itemPath = validateGcodeFilename(upData?.item?.path) ?? validRelPath
+            return json(200, {
+              ok: true,
+              path: itemPath,
+              name: itemPath.split('/').pop(),
+              size,
+            })
+          } finally {
+            await unlink(tmpPath).catch(() => {})
           }
-          gcodeFileSetCache = null
-          const itemPath = validateGcodeFilename(upData?.item?.path) ?? validRelPath
-          return json(200, {
-            ok: true,
-            path: itemPath,
-            name: itemPath.split('/').pop(),
-            size: buffer.byteLength,
-          })
         }
 
         if (sub === 'file') {
@@ -3188,11 +3341,12 @@ function printerMiddleware(req, res, next, { unpinned = false } = {}) {
               signal: AbortSignal.timeout(7000),
             })
           } else if (action === 'start') {
-            await assertReadyToStartPrint()
-            qRes = await fetchUpstream(`${printer}/server/job_queue/start`, {
-              method: 'POST',
-              signal: AbortSignal.timeout(7000),
-            })
+            qRes = await withPrintStartLock('Warteschlange starten', () =>
+              fetchUpstream(`${printer}/server/job_queue/start`, {
+                method: 'POST',
+                signal: AbortSignal.timeout(7000),
+              }),
+            )
           } else if (action === 'pause') {
             qRes = await fetchUpstream(`${printer}/server/job_queue/pause`, {
               method: 'POST',
@@ -3277,37 +3431,63 @@ function printerMiddleware(req, res, next, { unpinned = false } = {}) {
       if (path === '/api/presets') {
         if (req.method === 'POST') {
           const payload = await readJson(req, 8192)
-          const currentRes = await fetchUpstream(`${printer}/server/database/item?namespace=mainsail&key=presets`, {
-            signal: AbortSignal.timeout(5000),
-          }).catch(() => null)
-          const currentDb = currentRes?.ok ? (await currentRes.json().catch(() => null))?.result?.value ?? {} : {}
-          const knownToolCount =
-            capabilityCache?.toolCount ?? liveCapabilityRef.value?.toolCount ?? inferToolCountFromPresets(currentDb, null) ?? 1
-          let nextDb
-          try {
-            nextDb = applyMainsailPresetMutation(currentDb, { ...payload, toolCount: knownToolCount })
-          } catch (err) {
-            throw new ControlError(err.message || 'Ungültiges Preset.', 400)
-          }
-          const saveRes = await fetchUpstream(`${printer}/server/database/item`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ namespace: 'mainsail', key: 'presets', value: nextDb }),
-            signal: AbortSignal.timeout(6000),
+          const presets = await runSerializedDbWrite(async () => {
+            const currentRes = await fetchUpstream(`${printer}/server/database/item?namespace=mainsail&key=presets`, {
+              signal: AbortSignal.timeout(5000),
+            }).catch(() => null)
+            let currentDb = {}
+            if (!currentRes) {
+              throw new ControlError(
+                'Moonraker-Datenbank ist nicht erreichbar — Presets wurden nicht überschrieben.',
+                502,
+              )
+            }
+            if (currentRes.status === 404) {
+              currentDb = {}
+            } else if (!currentRes.ok) {
+              throw new ControlError(
+                `Aktuelle Presets konnten nicht gelesen werden (HTTP ${currentRes.status}) — Abbruch zum Schutz bestehender Presets.`,
+                502,
+              )
+            } else {
+              const parsed = await currentRes.json().catch(() => null)
+              const val = parsed?.result?.value
+              if (val != null && typeof val === 'object' && !Array.isArray(val)) {
+                currentDb = val
+              }
+            }
+            const knownToolCount =
+              capabilityCache?.toolCount ??
+              liveCapabilityRef.value?.toolCount ??
+              inferToolCountFromPresets(currentDb, null) ??
+              1
+            let nextDb
+            try {
+              nextDb = applyMainsailPresetMutation(currentDb, { ...payload, toolCount: knownToolCount })
+            } catch (err) {
+              throw new ControlError(err.message || 'Ungültiges Preset.', 400)
+            }
+            const saveRes = await fetchUpstream(`${printer}/server/database/item`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ namespace: 'mainsail', key: 'presets', value: nextDb }),
+              signal: AbortSignal.timeout(6000),
+            })
+            if (!saveRes.ok) {
+              const errJson = await saveRes.json().catch(() => null)
+              throw new ControlError(
+                errJson?.error?.message || `Presets konnten nicht gespeichert werden (HTTP ${saveRes.status}).`,
+                502,
+              )
+            }
+            const toolCount =
+              capabilityCache?.toolCount ??
+              liveCapabilityRef.value?.toolCount ??
+              inferToolCountFromPresets(nextDb, null) ??
+              1
+            return normalizePresets({ mainsail: nextDb, toolCount })
           })
-          if (!saveRes.ok) {
-            const errJson = await saveRes.json().catch(() => null)
-            throw new ControlError(
-              errJson?.error?.message || `Presets konnten nicht gespeichert werden (HTTP ${saveRes.status}).`,
-              502,
-            )
-          }
-          const toolCount =
-            capabilityCache?.toolCount ??
-            liveCapabilityRef.value?.toolCount ??
-            inferToolCountFromPresets(nextDb, null) ??
-            1
-          return json(200, { ok: true, presets: normalizePresets({ mainsail: nextDb, toolCount }) })
+          return json(200, { ok: true, presets })
         }
         const [mainsailRes, legacyRes] = await Promise.all([
           fetchUpstream(`${printer}/server/database/item?namespace=mainsail&key=presets`, {
@@ -3426,7 +3606,7 @@ function printerMiddleware(req, res, next, { unpinned = false } = {}) {
     closeLiveFeed,
     assertNoActiveJobForSwitch,
     notifySettingsChange: applyRuntimeSettingsChange,
-    emitSettingsEvent: payload => live.emitSettings(payload),
+    emitSettingsEvent: (payload, options) => live.emitSettings(payload, options),
     hasActiveWork: () =>
       live.hasClients() ||
       Boolean(currentJob) ||

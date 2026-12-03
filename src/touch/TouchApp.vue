@@ -85,9 +85,12 @@ const nightDim = ref(false)
 let brightnessBeforeNightDim = 100
 
 const effectiveBrightness = computed(() => (nightDim.value ? 15 : displayBrightness.value))
-const usingHardwarePwm = computed(
-  () => brightnessMode.value === 'hw' && Boolean(backlightState.value?.available && backlightState.value?.writable),
+const hasHardwarePwm = computed(
+  () =>
+    Boolean(backlightState.value?.available && backlightState.value?.writable) &&
+    (backlightState.value?.max ?? 0) > 1,
 )
+const usingHardwarePwm = computed(() => brightnessMode.value === 'hw' && hasHardwarePwm.value)
 
 async function loadBacklight() {
   try {
@@ -97,13 +100,21 @@ async function loadBacklight() {
     if (data && typeof data === 'object') {
       backlightState.value = data
       if (data.available && data.writable) {
-        if (brightnessMode.value === 'hw') {
-          if (data.power !== 'on' || data.brightness === 0) {
+        if (brightnessMode.value === 'hw' && (data.max ?? 0) > 1) {
+          if (data.power !== 'on' || data.brightness !== effectiveBrightness.value) {
             applyBacklight({ brightness: effectiveBrightness.value, power: 'on' })
           }
-        } else if (data.power !== 'on' || (data.brightness != null && data.brightness < 100)) {
-          // Keep panel LED at 100% while awake in Soft-Dim mode so PWM panels never double-dim.
-          applyBacklight({ brightness: 100, power: 'on' })
+        } else {
+          if (brightnessMode.value === 'hw' && (data.max ?? 0) <= 1) {
+            brightnessMode.value = 'soft'
+            try {
+              globalThis.localStorage?.setItem(BRIGHTNESS_MODE_KEY, 'soft')
+            } catch {}
+          }
+          if (data.power !== 'on' || (data.brightness != null && data.brightness < 100)) {
+            // Keep panel LED at 100% while awake in Soft-Dim mode so PWM panels never double-dim.
+            applyBacklight({ brightness: 100, power: 'on' })
+          }
         }
       }
     }
@@ -274,19 +285,37 @@ const DEFAULT_PRESETS = [
   { name: 'ABS', bed: 110, tools: [255] },
 ]
 const presets = ref(DEFAULT_PRESETS)
+let presetsAbort = null
+let presetsEpoch = 0
 
 async function loadPresets() {
+  presetsAbort?.abort()
+  const controller = new AbortController()
+  presetsAbort = controller
+  const epoch = ++presetsEpoch
+  const timer = setTimeout(() => controller.abort(), 6000)
   try {
     const res = await fetch(withPrinterParam('/api/presets', scopedPrinterId.value), {
-      signal: AbortSignal.timeout(6000),
+      signal: controller.signal,
     })
-    if (!res.ok) return
+    if (!res.ok || epoch !== presetsEpoch) return
     const data = await res.json().catch(() => null)
+    if (epoch !== presetsEpoch) return
     if (Array.isArray(data?.presets) && data.presets.length) presets.value = data.presets
   } catch {
     // Keep safe defaults
+  } finally {
+    clearTimeout(timer)
+    if (presetsAbort === controller) presetsAbort = null
   }
 }
+
+watch(feedback, next => {
+  if (next) {
+    localToast.value = null
+    clearTimeout(localToastTimer)
+  }
+})
 
 function showLocalToast(item) {
   clearTimeout(localToastTimer)
@@ -399,10 +428,15 @@ async function loadRecoveryPowerDevices() {
 
 watch(klipperNeedsRecovery, needs => {
   if (needs) {
+    wakeFromScreensaver(false)
     activePrompt.value = null
     closeNumpad()
     loadRecoveryPowerDevices()
   }
+})
+
+watch(showToolchangerError, hasError => {
+  if (hasError) wakeFromScreensaver(false)
 })
 
 async function toggleRecoveryPower(dev) {
@@ -516,17 +550,20 @@ const showSaveConfigPill = computed(
   () => online.value && status.value?.klipperState === 'ready' && status.value?.saveConfigPending === true && !isPrintActive.value,
 )
 const confirmSaveConfig = ref(false)
+let saveConfigTimer = null
 function handleSaveConfigPill() {
   if (!showSaveConfigPill.value || pending.value) return
   if (!confirmSaveConfig.value) {
     confirmSaveConfig.value = true
-    clearTimeout(safetyTimer)
-    safetyTimer = setTimeout(() => {
+    clearTimeout(saveConfigTimer)
+    saveConfigTimer = setTimeout(() => {
       confirmSaveConfig.value = false
     }, 6000)
     return
   }
   confirmSaveConfig.value = false
+  clearTimeout(saveConfigTimer)
+  saveConfigTimer = null
   send({ action: 'save_config' })
 }
 
@@ -642,10 +679,12 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  presetsAbort?.abort()
   clearInterval(idleCheckTimer)
   clearTimeout(wakeShieldTimer)
   clearTimeout(localToastTimer)
   clearTimeout(safetyTimer)
+  clearTimeout(saveConfigTimer)
 })
 
 // Top-bar quick telemetry

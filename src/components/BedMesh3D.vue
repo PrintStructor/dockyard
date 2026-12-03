@@ -1,9 +1,9 @@
 <script setup>
-import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import * as THREE from 'three'
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js'
 import { Grid3x3, RotateCcw } from '@lucide/vue'
-import { t } from '../i18n.mjs'
+import { t, locale } from '../i18n.mjs'
 
 const props = defineProps({
   mesh: { type: Object, required: true },
@@ -22,6 +22,21 @@ let resizeObserver = null
 let rafId = null
 let meshGroup = null
 let needsRender = true
+let isInteracting = false
+let canvasEl = null
+
+const formatMm = value =>
+  typeof value === 'number' && Number.isFinite(value)
+    ? `${value > 0 ? '+' : ''}${value.toLocaleString(locale.value, { minimumFractionDigits: 3, maximumFractionDigits: 3 })} mm`
+    : '—'
+
+const meshMinLabel = computed(() => formatMm(props.mesh?.min))
+const meshMaxLabel = computed(() => formatMm(props.mesh?.max))
+const meshRangeLabel = computed(() =>
+  typeof props.mesh?.range === 'number' && Number.isFinite(props.mesh.range)
+    ? `Δ ${props.mesh.range.toLocaleString(locale.value, { minimumFractionDigits: 3, maximumFractionDigits: 3 })} mm`
+    : '',
+)
 
 // Restrained technical cockpit ramp: slate -> muted teal -> olive -> lime -> warm amber
 const RAMP_STOPS = [
@@ -201,7 +216,28 @@ function rebuildMesh() {
   meshGroup.add(new THREE.Line(axisGeoY, new THREE.LineBasicMaterial({ color: 0x6ed5e7 })))
 
   scene.add(meshGroup)
+  invalidate()
+}
+
+function invalidate() {
+  if (document.hidden || !renderer || !scene || !camera || !controls) return
   needsRender = true
+  if (rafId == null) {
+    rafId = requestAnimationFrame(renderFrame)
+  }
+}
+
+function renderFrame() {
+  rafId = null
+  if (document.hidden || !controls || !renderer || !scene || !camera) return
+  const moved = controls.update()
+  if (moved || needsRender) {
+    renderer.render(scene, camera)
+    needsRender = false
+  }
+  if (moved || isInteracting) {
+    rafId = requestAnimationFrame(renderFrame)
+  }
 }
 
 function resetCamera() {
@@ -209,20 +245,42 @@ function resetCamera() {
   camera.position.set(2.15, 1.85, 2.35)
   controls.target.set(0, 0, 0)
   controls.update()
-  needsRender = true
+  invalidate()
 }
 
-function startLoop() {
-  const tick = () => {
-    rafId = requestAnimationFrame(tick)
-    if (!controls || !renderer || !scene || !camera) return
-    const moved = controls.update()
-    if (moved || needsRender) {
-      renderer.render(scene, camera)
-      needsRender = false
+function onVisibilityChange() {
+  if (document.hidden) {
+    if (rafId != null) {
+      cancelAnimationFrame(rafId)
+      rafId = null
     }
+  } else {
+    invalidate()
   }
-  rafId = requestAnimationFrame(tick)
+}
+
+function onContextLost(event) {
+  event.preventDefault()
+  if (rafId != null) {
+    cancelAnimationFrame(rafId)
+    rafId = null
+  }
+  webglError.value = 'WebGL-Kontext verloren — Ansicht neu laden.'
+}
+
+function onContextRestored() {
+  webglError.value = ''
+  rebuildMesh()
+}
+
+function onControlStart() {
+  isInteracting = true
+  invalidate()
+}
+
+function onControlEnd() {
+  isInteracting = false
+  invalidate()
 }
 
 onMounted(() => {
@@ -234,19 +292,22 @@ onMounted(() => {
     const w = Math.max(240, host.clientWidth || 420)
     const h = Math.max(220, host.clientHeight || 280)
     renderer.setSize(w, h)
-    host.appendChild(renderer.domElement)
+    canvasEl = renderer.domElement
+    canvasEl.addEventListener('webglcontextlost', onContextLost, false)
+    canvasEl.addEventListener('webglcontextrestored', onContextRestored, false)
+    host.appendChild(canvasEl)
 
     scene = new THREE.Scene()
     camera = new THREE.PerspectiveCamera(36, w / h, 0.1, 40)
-    controls = new OrbitControls(camera, renderer.domElement)
+    controls = new OrbitControls(camera, canvasEl)
     controls.enableDamping = true
     controls.dampingFactor = 0.08
     controls.minDistance = 1.6
     controls.maxDistance = 8
     controls.maxPolarAngle = Math.PI * 0.48
-    controls.addEventListener('change', () => {
-      needsRender = true
-    })
+    controls.addEventListener('start', onControlStart)
+    controls.addEventListener('end', onControlEnd)
+    controls.addEventListener('change', invalidate)
 
     const hemi = new THREE.HemisphereLight(0xf3f7f4, 0x1b262c, 1.15)
     scene.add(hemi)
@@ -254,9 +315,9 @@ onMounted(() => {
     dir.position.set(3, 5, 4)
     scene.add(dir)
 
+    document.addEventListener('visibilitychange', onVisibilityChange)
     resetCamera()
     rebuildMesh()
-    startLoop()
 
     resizeObserver = new ResizeObserver(() => {
       if (!host || !renderer || !camera) return
@@ -265,7 +326,7 @@ onMounted(() => {
       camera.aspect = nextW / nextH
       camera.updateProjectionMatrix()
       renderer.setSize(nextW, nextH)
-      needsRender = true
+      invalidate()
     })
     resizeObserver.observe(host)
   } catch {
@@ -279,16 +340,26 @@ watch([() => props.mesh, scaleMode, showWireframe], () => {
 
 onBeforeUnmount(() => {
   if (rafId != null) cancelAnimationFrame(rafId)
+  rafId = null
+  document.removeEventListener('visibilitychange', onVisibilityChange)
+  if (canvasEl) {
+    canvasEl.removeEventListener('webglcontextlost', onContextLost, false)
+    canvasEl.removeEventListener('webglcontextrestored', onContextRestored, false)
+  }
   resizeObserver?.disconnect()
+  controls?.removeEventListener('start', onControlStart)
+  controls?.removeEventListener('end', onControlEnd)
+  controls?.removeEventListener('change', invalidate)
   controls?.dispose()
   if (meshGroup && scene) {
     scene.remove(meshGroup)
     disposeGroup(meshGroup)
   }
   renderer?.dispose()
-  if (renderer?.domElement?.parentNode) {
-    renderer.domElement.parentNode.removeChild(renderer.domElement)
+  if (canvasEl?.parentNode) {
+    canvasEl.parentNode.removeChild(canvasEl)
   }
+  canvasEl = null
   renderer = null
   scene = null
   camera = null
@@ -341,6 +412,13 @@ onBeforeUnmount(() => {
       role="img"
       :aria-label="t('Interaktive 3D-Bett-Mesh-Ansicht')"
     />
+
+    <div class="mesh-3d-legend" :aria-label="t('Höhenskala')">
+      <span>{{ meshMinLabel }}</span>
+      <span class="mesh-3d-ramp" aria-hidden="true" />
+      <span v-if="meshRangeLabel" class="mesh-3d-range">{{ meshRangeLabel }}</span>
+      <span>{{ meshMaxLabel }}</span>
+    </div>
 
     <div class="mesh-heatmap-caption">
       <span>{{ t('Ziehen zum Drehen · Scrollen zum Zoomen · Rahmen = Z 0,00 mm') }}</span>

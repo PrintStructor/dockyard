@@ -54,6 +54,14 @@ const zSteps = [0.1, 1, 10]
 const xyStep = ref(10)
 const zStep = ref(1)
 
+watch(
+  bedSmall,
+  small => {
+    if (small && xyStep.value > 50) xyStep.value = 50
+  },
+  { immediate: true },
+)
+
 const BASE_EXTRUDE_LENGTHS = [5, 10, 25, 50, 100]
 const EXTRUDE_SPEEDS = [2, 5, 10]
 const extrudeLength = ref(10)

@@ -87,15 +87,26 @@ const popoverDirtyConfirm = ref(null)
 const popoverError = ref('')
 const announcements = ref([])
 const unreadAnnouncementsCount = computed(() => announcements.value.filter(item => item && !item.dismissed).length)
+let announcementsAbort = null
+let announcementsEpoch = 0
 
 async function loadAnnouncements() {
+  announcementsAbort?.abort()
+  const controller = new AbortController()
+  announcementsAbort = controller
+  const epoch = ++announcementsEpoch
+  const timer = setTimeout(() => controller.abort(), 5000)
   try {
-    const res = await fetch('/api/system/announcements', { signal: AbortSignal.timeout(5000) })
-    if (!res.ok) return
+    const res = await fetch('/api/system/announcements', { signal: controller.signal })
+    if (!res.ok || epoch !== announcementsEpoch) return
     const data = await res.json().catch(() => null)
+    if (epoch !== announcementsEpoch) return
     announcements.value = Array.isArray(data?.entries) ? data.entries : []
   } catch {
-    // Optional endpoint
+    // Optional endpoint or aborted during printer switch
+  } finally {
+    clearTimeout(timer)
+    if (announcementsAbort === controller) announcementsAbort = null
   }
 }
 
@@ -1060,9 +1071,10 @@ async function acknowledgeUncertain() {
           :title="t('{0} ungelesene Moonraker-Meldungen', [unreadAnnouncementsCount])"
         >
           {{ unreadAnnouncementsCount }}
+          <span class="sr-only">{{ t('{0} ungelesene Moonraker-Meldungen', [unreadAnnouncementsCount]) }}</span>
         </span>
         <span
-          v-else-if="configEditor.isDirty.value"
+          v-if="configEditor.isDirty.value"
           class="nav-dirty-dot"
           :title="t('Ungespeicherte Konfigurationsänderungen')"
         >
@@ -1565,9 +1577,16 @@ async function acknowledgeUncertain() {
                         status.klipperState !== 'ready' ||
                         pending ||
                         !!status.control?.job ||
+                        (temp === 0 && status.printState === 'printing') ||
                         (temp > 0 && (status.capabilities?.bedMax == null || temp > status.capabilities.bedMax))
                       "
-                      :title="temp === 0 ? t('Druckbett ausschalten') : t('Druckbett auf {0} °C heizen', [temp])"
+                      :title="
+                        temp === 0
+                          ? status.printState === 'printing'
+                            ? t('Druckbett ausschalten ist während eines laufenden Drucks gesperrt.')
+                            : t('Druckbett ausschalten')
+                          : t('Druckbett auf {0} °C heizen', [temp])
+                      "
                       @click="send({ action: 'temperature', heater: 'heater_bed', target: temp })"
                     >
                       {{ temp === 0 ? t('Aus') : `${temp}°` }}
@@ -1718,6 +1737,7 @@ async function acknowledgeUncertain() {
                 <dt>Spoolman</dt>
                 <dd>
                   <SpoolmanPicker
+                    :key="`${printerSwitchKey}-${selected}`"
                     :spoolman="status.spoolman"
                     :tool="selected"
                     :selected-spool="current.spool ?? null"

@@ -75,15 +75,20 @@ export function toolActionReason(status, action, tool, online = true, pending = 
       return 'Kein Werkzeug aufgenommen. Pickup verwenden.'
     }
   }
-  if (
-    (action === 'park' || action === 'pickup' || action === 'select' || status.active == null) &&
-    (!Number.isFinite(status.position?.[2]) || status.position[2] > 300)
-  ) {
-    return 'Für Parken/Pickup/Wechsel muss die aktuelle Z-Position höchstens 300 mm sein.'
-  }
-
   const ids = bulk ? filamentToolIds(status) : [tool]
   if (!ids.length) return 'Kein aktivierter Sensor meldet Filament am Eingang.'
+
+  const requiresDockChange =
+    action === 'park' ||
+    action === 'pickup' ||
+    action === 'select' ||
+    action === 'unload_all' ||
+    status.active == null ||
+    (['load', 'unload', 'clean', 'purge'].includes(action) && status.active !== tool) ||
+    (action === 'load_all' && ids.some(id => id !== status.active))
+  if (requiresDockChange && (!Number.isFinite(status.position?.[2]) || status.position[2] > 300)) {
+    return 'Für Parken/Pickup/Wechsel muss die aktuelle Z-Position höchstens 300 mm sein.'
+  }
   if (action !== 'park' && ids.some(id => !status.capabilities?.toolSelect?.[id])) {
     return 'Werkzeug oder Auswahlmakro fehlt.'
   }

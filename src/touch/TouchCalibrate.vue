@@ -1,5 +1,5 @@
 <script setup>
-import { computed, onBeforeUnmount, ref } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import {
   Crosshair,
   SlidersHorizontal,
@@ -41,14 +41,16 @@ const canStartMotionCal = computed(
     allHomed.value &&
     !props.status?.detectionMismatch &&
     !props.status?.detectionConflict &&
-    props.status?.toolchangerState !== 'error',
+    props.status?.toolchangerState !== 'error' &&
+    props.status?.toolchangerState !== 'changing' &&
+    (!props.status?.isToolchanger || props.status?.active != null),
 )
 
 const caps = computed(() => props.status?.capabilities ?? {})
 const manualProbe = computed(() => props.status?.manualProbe ?? null)
 const bedScrews = computed(() => props.status?.bedScrews ?? null)
 
-const MANUAL_PROBE_STEPS = [-0.1, -0.025, -0.01, 0.01, 0.025, 0.1]
+const MANUAL_PROBE_STEPS = [-1, -0.1, -0.025, -0.01, 0.01, 0.025, 0.1, 1]
 
 const confirmKey = ref('')
 let confirmTimer = null
@@ -67,6 +69,112 @@ function runConfirmed(key, payload) {
   resetConfirm()
   props.send(payload)
 }
+
+// Live console result card for SCREWS_TILT_CALCULATE & PROBE_ACCURACY
+const pendingResultKind = ref('') // 'screws_tilt' | 'probe_accuracy' | ''
+const calResult = ref(null) // { kind, title, items: [{ label, value, tone }] }
+let consoleAbort = null
+
+async function fetchCalibrationConsoleResult(kind) {
+  if (!props.online || !kind) return
+  consoleAbort?.abort()
+  consoleAbort = new AbortController()
+  try {
+    const res = await fetch(withPrinterParam('/api/console', props.printerId), { signal: consoleAbort.signal })
+    if (!res.ok) return
+    const data = await res.json().catch(() => null)
+    const entries = Array.isArray(data?.entries) ? data.entries : []
+    const lines = entries
+      .map(e => String(e?.message ?? '').replace(/^\/\/\s*/, '').trim())
+      .filter(Boolean)
+
+    if (kind === 'probe_accuracy') {
+      for (let i = lines.length - 1; i >= 0; i--) {
+        const m =
+          /probe accuracy results:\s*maximum\s+([-0-9.]+),\s*minimum\s+([-0-9.]+),\s*range\s+([-0-9.]+),\s*average\s+([-0-9.]+),\s*median\s+([-0-9.]+),\s*standard deviation\s+([-0-9.]+)/i.exec(
+            lines[i],
+          )
+        if (m) {
+          const rangeVal = Number(m[3])
+          const stdVal = Number(m[6])
+          calResult.value = {
+            kind,
+            title: 'PROBE_ACCURACY',
+            items: [
+              { label: t('Spanne'), value: `${m[3]} mm`, tone: Number.isFinite(rangeVal) && rangeVal > 0.025 ? 'amber' : 'ok' },
+              { label: 'StdDev', value: `${m[6]} mm`, tone: Number.isFinite(stdVal) && stdVal > 0.01 ? 'amber' : 'ok' },
+              { label: t('Mittel'), value: `${m[4]} mm`, tone: 'muted' },
+              { label: 'Min/Max', value: `${m[2]} / ${m[1]}`, tone: 'muted' },
+            ],
+          }
+          return
+        }
+      }
+    } else if (kind === 'screws_tilt') {
+      const parsed = []
+      for (let i = lines.length - 1; i >= 0 && parsed.length < 6; i--) {
+        const line = lines[i]
+        const baseMatch = /^([^(:\n]{2,40})\s*\(base\)\s*:\s*x=/i.exec(line)
+        if (baseMatch) {
+          parsed.unshift({ label: baseMatch[1].trim(), value: t('Basis'), tone: 'ok' })
+          break
+        }
+        const adjMatch = /^([^:\n]{2,40})\s*:\s*x=[^:]+:\s*adjust\s+(CW|CCW)\s+(\d{2}:\d{2})/i.exec(line)
+        if (adjMatch) {
+          const turns = adjMatch[3]
+          const isZero = turns === '00:00' || turns === '00:01' || turns === '00:02'
+          parsed.unshift({
+            label: adjMatch[1].trim(),
+            value: `${adjMatch[2].toUpperCase()} ${turns}`,
+            tone: isZero ? 'ok' : 'amber',
+          })
+        } else if (parsed.length > 0) {
+          break
+        }
+      }
+      if (parsed.length) {
+        calResult.value = {
+          kind,
+          title: 'SCREWS_TILT_CALCULATE',
+          items: parsed,
+        }
+      }
+    }
+  } catch {
+    // Ignore abort / transient errors
+  }
+}
+
+async function runWithConsoleResult(action, kind) {
+  if (!canStartMotionCal.value) return
+  pendingResultKind.value = kind
+  calResult.value = null
+  const ok = await props.send({ action })
+  if (!ok) {
+    pendingResultKind.value = ''
+    return
+  }
+  // If synchronous or completed right away, load result shortly after
+  if (!props.status?.control?.job) {
+    setTimeout(() => {
+      if (pendingResultKind.value === kind) {
+        fetchCalibrationConsoleResult(kind)
+        pendingResultKind.value = ''
+      }
+    }, 350)
+  }
+}
+
+watch(
+  () => props.status?.control?.lastResult?.id,
+  () => {
+    if (pendingResultKind.value && !props.status?.control?.job) {
+      const kind = pendingResultKind.value
+      pendingResultKind.value = ''
+      fetchCalibrationConsoleResult(kind)
+    }
+  },
+)
 
 // Live endstops query
 const endstops = ref([])
@@ -106,6 +214,7 @@ const canSaveConfig = computed(
 onBeforeUnmount(() => {
   resetConfirm()
   endstopsAbort?.abort()
+  consoleAbort?.abort()
 })
 </script>
 
@@ -245,7 +354,7 @@ onBeforeUnmount(() => {
           type="button"
           class="touch-btn touch-cal-card touch-btn-surface"
           :disabled="!canStartMotionCal"
-          @click="send({ action: 'screws_tilt_calculate' })"
+          @click="runWithConsoleResult('screws_tilt_calculate', 'screws_tilt')"
         >
           <SlidersHorizontal :size="18" />
           <strong>{{ t('Schrauben-Neigung') }}</strong>
@@ -257,7 +366,7 @@ onBeforeUnmount(() => {
           type="button"
           class="touch-btn touch-cal-card touch-btn-surface"
           :disabled="!canStartMotionCal"
-          @click="send({ action: 'probe_accuracy' })"
+          @click="runWithConsoleResult('probe_accuracy', 'probe_accuracy')"
         >
           <Crosshair :size="18" />
           <strong>{{ t('Probe-Genauigkeit') }}</strong>
@@ -291,11 +400,24 @@ onBeforeUnmount(() => {
         </button>
 
         <button
+          v-if="caps.nudgeRing"
+          type="button"
+          class="touch-btn touch-cal-card"
+          :class="confirmKey === 'nudge_ring' ? 'touch-btn-amber' : 'touch-btn-surface'"
+          :disabled="!enabled || moving || status?.detectionConflict || status?.toolchangerState === 'error' || status?.toolchangerState === 'changing'"
+          @click="runConfirmed('nudge_ring', { action: 'calibrate_nudge_ring' })"
+        >
+          <Crosshair :size="18" />
+          <strong>{{ confirmKey === 'nudge_ring' ? t('Starten?') : t('Nudge Ring XY') }}</strong>
+          <small>NUDGE_CALIBRATE_RING_XY</small>
+        </button>
+
+        <button
           v-if="caps.nudgeAll"
           type="button"
           class="touch-btn touch-cal-card"
           :class="confirmKey === 'nudge_all' ? 'touch-btn-amber' : 'touch-btn-surface'"
-          :disabled="!enabled || moving || status?.detectionConflict || status?.toolchangerState === 'error'"
+          :disabled="!enabled || moving || status?.detectionConflict || status?.toolchangerState === 'error' || status?.toolchangerState === 'changing'"
           @click="runConfirmed('nudge_all', { action: 'calibrate_nudge_all' })"
         >
           <Crosshair :size="18" />
@@ -325,6 +447,30 @@ onBeforeUnmount(() => {
           <strong>{{ t('Endschalter') }}</strong>
           <small>QUERY_ENDSTOPS</small>
         </button>
+      </div>
+
+      <div v-if="calResult?.items?.length" class="touch-cal-result-card">
+        <div class="touch-cal-result-head">
+          <strong>{{ calResult.title }}</strong>
+          <button
+            type="button"
+            class="touch-btn touch-btn-ghost touch-btn-icon"
+            :aria-label="t('Schließen')"
+            @click="calResult = null"
+          >
+            <X :size="16" />
+          </button>
+        </div>
+        <div class="touch-endstops-strip">
+          <span
+            v-for="item in calResult.items"
+            :key="item.label"
+            class="touch-pill"
+            :class="item.tone"
+          >
+            {{ item.label }}: {{ item.value }}
+          </span>
+        </div>
       </div>
 
       <div v-if="endstops.length" class="touch-endstops-strip">

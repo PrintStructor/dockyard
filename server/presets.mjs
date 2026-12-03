@@ -258,9 +258,12 @@ export function applyMainsailPresetMutation(currentDb, payload) {
   }
   if (payload?.chamber !== undefined) {
     const existingChamberKey = findChamberKey(prevValues)
-    const rawKey = typeof payload.chamberKey === 'string' && /^[A-Za-z0-9 _.-]{1,64}$/.test(payload.chamberKey.trim())
-      ? payload.chamberKey.trim()
-      : null
+    const trimmedChamberKey = typeof payload.chamberKey === 'string' ? payload.chamberKey.trim() : ''
+    const rawKey =
+      /^(?:heater_generic|temperature_fan)\s+[A-Za-z0-9_.-]{1,48}$/.test(trimmedChamberKey) &&
+      !/\b(?:__proto__|constructor|prototype)\b/i.test(trimmedChamberKey)
+        ? trimmedChamberKey
+        : null
     const chamberKey = existingChamberKey || rawKey || 'heater_generic chamber'
     const isTempFan = /^temperature_fan\s+/i.test(chamberKey)
     nextValues[chamberKey] = {

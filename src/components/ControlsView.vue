@@ -242,6 +242,7 @@ function coolAll() {
 }
 
 async function coolBed() {
+  if (props.status?.printState === 'printing') return
   if (await props.send({ action: 'temperature', heater: 'heater_bed', target: 0 })) {
     delete drafts.value.bed
     delete submitted.value.bed
@@ -298,9 +299,14 @@ function togglePresetPerToolMode() {
   presetPerToolMode.value = !presetPerToolMode.value
   if (presetPerToolMode.value) {
     const base = Number.isFinite(Number(presetExtruderDraft.value)) ? Math.round(Number(presetExtruderDraft.value)) : 0
+    const slice = presetToolDrafts.value.slice(0, toolCount.value).map(v => Number(v))
+    const allUniform = slice.length === 0 || slice.every(v => !Number.isFinite(v) || v === slice[0])
     presetToolDrafts.value = Array.from({ length: toolCount.value }, (_, id) =>
-      Number.isFinite(Number(presetToolDrafts.value[id])) ? Math.round(Number(presetToolDrafts.value[id])) : base,
+      allUniform || !Number.isFinite(slice[id]) ? base : Math.round(slice[id]),
     )
+  } else {
+    const firstPositive = presetToolDrafts.value.slice(0, toolCount.value).find(v => Number.isFinite(Number(v)) && Number(v) > 0)
+    if (firstPositive != null) presetExtruderDraft.value = Math.round(Number(firstPositive))
   }
 }
 
@@ -1001,8 +1007,12 @@ watch(motion, allowed => {
             <button
               type="button"
               class="subtle-button bed-cooldown"
-              :disabled="!enabled || limitFor('bed') == null"
-              :title="t('Nur das Druckbett ausschalten')"
+              :disabled="!enabled || limitFor('bed') == null || status?.printState === 'printing'"
+              :title="
+                status?.printState === 'printing'
+                  ? t('Druckbett ausschalten ist während eines laufenden Drucks gesperrt.')
+                  : t('Nur das Druckbett ausschalten')
+              "
               :aria-label="t('Cooldown nur für das Druckbett')"
               @click="coolBed"
             >

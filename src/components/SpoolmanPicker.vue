@@ -10,6 +10,7 @@ const props = defineProps({
   tool: { type: Number, default: null },
   selectedSpool: { type: Object, default: null },
   compact: { type: Boolean, default: false },
+  alignRight: { type: Boolean, default: false },
 })
 
 const emit = defineEmits(['changed'])
@@ -158,7 +159,7 @@ onBeforeUnmount(() => {
     <div
       v-if="open"
       class="spoolman-popover"
-      :class="{ 'align-right': compact }"
+      :class="{ 'align-right': compact || alignRight }"
       role="dialog"
       :aria-label="isToolScoped ? t('Spoolman-Spule für T{0}', [tool]) : t('Aktive Spoolman-Spule')"
     >

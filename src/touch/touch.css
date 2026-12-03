@@ -163,6 +163,7 @@ svg {
   align-items: center;
   gap: 7px;
   height: 36px;
+  max-width: 210px;
   padding: 0 10px;
   border: 1px solid var(--line);
   border-radius: 8px;
@@ -170,7 +171,14 @@ svg {
   font-size: 13px;
   font-weight: 600;
   white-space: nowrap;
+  overflow: hidden;
   flex-shrink: 0;
+}
+
+.touch-printer-pill > span:not(.touch-accent-dot) {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .touch-printer-pill.interactive:active {
@@ -495,7 +503,7 @@ svg {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  min-height: 30px;
+  min-height: 36px;
   padding: 0 10px;
   border: 1px solid var(--line);
   border-radius: 6px;
@@ -1315,14 +1323,14 @@ svg {
 
 .touch-hud-extra-row {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(95px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(84px, 1fr));
   gap: 6px;
 }
 
 .touch-hud-extra-row .touch-btn {
   min-height: 42px;
-  padding: 0 8px;
-  font-size: 12px;
+  padding: 0 6px;
+  font-size: 11.5px;
 }
 
 /* ================================================================
@@ -2039,7 +2047,7 @@ svg {
 
 .touch-cal-steps-grid {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 8px;
 }
 
@@ -2053,11 +2061,67 @@ svg {
   grid-template-columns: 1fr 1fr 1.2fr;
 }
 
+.touch-cal-result-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-sm);
+  background: var(--surface-deep);
+}
+
+.touch-cal-result-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--text);
+}
+
+.touch-cal-result-head .touch-btn-icon {
+  width: 32px;
+  height: 32px;
+  min-height: 32px;
+}
+
 .touch-endstops-strip {
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
   padding-top: 4px;
+}
+
+.touch-preset-sheet-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  max-height: 290px;
+  overflow-y: auto;
+}
+
+.touch-preset-sheet-item {
+  flex-direction: column;
+  align-items: flex-start;
+  justify-content: center;
+  min-height: 62px;
+  padding: 10px 12px;
+  gap: 4px;
+  text-align: left;
+}
+
+.touch-preset-sheet-top {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+}
+
+.touch-preset-sheet-item small {
+  font-size: 11.5px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
 }
 
 /* ================================================================
@@ -2094,14 +2158,24 @@ svg {
   align-items: center;
   justify-content: space-between;
   gap: 12px;
+  min-width: 0;
+}
+
+.touch-sheet-head > div {
+  min-width: 0;
+  flex: 1;
 }
 
 .touch-sheet-head h2 {
-  display: inline-flex;
+  display: flex;
   align-items: center;
   gap: 8px;
   font-size: 17px;
   font-weight: 600;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .touch-sheet-head p {
@@ -2422,6 +2496,10 @@ svg {
   gap: 10px;
 }
 
+.touch-confirm-actions.three {
+  grid-template-columns: 0.9fr 1fr 1.25fr;
+}
+
 .touch-exclude-sheet {
   width: min(680px, 100%);
   height: min(420px, 100%);
@@ -2558,6 +2636,8 @@ svg {
   display: flex;
   flex-direction: column;
   gap: 8px;
+  max-height: 280px;
+  overflow-y: auto;
 }
 
 .touch-printer-choice {

@@ -669,7 +669,7 @@ export function parseLogTail({
   if (normalized.endsWith('\n')) normalized = normalized.slice(0, -1)
   let lines = normalized.length ? normalized.split('\n') : []
 
-  const byteTruncated = statusCode === 206 && totalBytes > fetchedBytes
+  const byteTruncated = (statusCode === 206 || statusCode === 200) && totalBytes > fetchedBytes
   if (byteTruncated && lines.length > 1) {
     // Drop the leading line fragment that likely started mid-line / mid-UTF-8 sequence.
     lines = lines.slice(1)

@@ -20,7 +20,13 @@ export function printControlReason(status, action, online = true, pending = fals
       return 'Während eines Drucks, einer Pause oder laufender Befehle gesperrt.'
     }
     if (status.detectionConflict) return 'Werkzeugerkennung prüfen.'
+    const coldBootUninitialized =
+      status.toolchangerState === 'uninitialized' && status.active == null && status.detected != null
+    if (status.detectionMismatch && !status.homingCanInitialize && !coldBootUninitialized) {
+      return 'Werkzeugerkennung prüfen.'
+    }
     if (status.toolchangerState === 'error') return 'Toolchangerfehler zuerst am Gerät prüfen.'
+    if (status.toolchangerState === 'changing') return 'Werkzeugwechsel läuft gerade. Bitte warten.'
     return ''
   }
 

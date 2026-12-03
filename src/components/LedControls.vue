@@ -114,7 +114,7 @@ function runLeveling() {
 
 function releaseMotors() {
   if (motorsReason.value) return
-  if (levelingApplied.value && !confirmMotors.value) {
+  if ((levelingApplied.value || props.status?.capabilities?.qgl) && !confirmMotors.value) {
     confirmMotors.value = true
     clearTimeout(confirmMotorsTimer)
     confirmMotorsTimer = setTimeout(resetMotorsConfirm, 5000)

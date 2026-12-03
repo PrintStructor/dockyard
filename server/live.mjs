@@ -226,12 +226,18 @@ export function createLiveFeed({
     return true
   }
 
-  const emit = (event, value, { skipLite = false } = {}) => {
+  const emit = (event, value, { skipLite = false, unpinnedOnly = false } = {}) => {
     if (!clients.size) return
+    if (skipLite && !hasFullClient()) return
+    const targets = [...clients.entries()].filter(([, meta]) => {
+      if (skipLite && meta.lite) return false
+      if (unpinnedOnly && !meta.unpinned) return false
+      return true
+    })
+    if (!targets.length) return
     const message = `event: ${event}\ndata: ${JSON.stringify(value)}\n\n`
     const now = Date.now()
-    for (const [res, meta] of [...clients.entries()]) {
-      if (skipLite && meta.lite) continue
+    for (const [res] of targets) {
       writeToClient(res, message, now)
     }
   }
@@ -542,6 +548,9 @@ export function createLiveFeed({
     hasClients() {
       return clients.size > 0
     },
+    currentRaw() {
+      return ready ? raw : null
+    },
     getActivePrompt() {
       return promptParser.getActive()
     },
@@ -558,8 +567,8 @@ export function createLiveFeed({
     emitUpdate(payload) {
       if (clients.size && payload) emit('update', payload, { skipLite: true })
     },
-    emitSettings(payload) {
-      if (clients.size && payload) emit('settings', payload)
+    emitSettings(payload, options = {}) {
+      if (clients.size && payload) emit('settings', payload, options)
     },
     emitOfflineTo(list) {
       const now = Date.now()

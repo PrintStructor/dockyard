@@ -399,7 +399,7 @@ export function createGcodeParser({ filename = '', defaultLayerHeight = 0.2, def
       const idx = line.indexOf('CURRENT_LAYER=')
       if (idx !== -1) {
         const parsed = parseInt(line.slice(idx + 14), 10)
-        if (Number.isInteger(parsed) && parsed > 0) {
+        if (Number.isInteger(parsed) && parsed > 0 && parsed <= 20_000) {
           sawLayerMarker = true
           layer = parsed
         }
@@ -534,7 +534,10 @@ export function createGcodeParser({ filename = '', defaultLayerHeight = 0.2, def
       finalFloat = thinned
     }
 
-    const maxLayer = Math.max(layer, ...layerZMap.keys(), 0)
+    let maxLayer = Math.min(20_000, Math.max(layer, 0))
+    for (const k of layerZMap.keys()) {
+      if (k > maxLayer && k <= 20_000) maxLayer = k
+    }
     const layerHeights = []
     for (let l = 1; l <= maxLayer; l++) {
       layerHeights.push(Number((layerZMap.get(l) ?? l * layerHeight).toFixed(3)))
@@ -617,14 +620,22 @@ export async function fetchGcodeMeshBinary({ printer, filename, cacheKey = filen
     throw new Error(`G-Code-Datei konnte nicht geladen werden (HTTP ${response.status}).`)
   }
 
+  const MAX_STREAM_BYTES = 150 * 1024 * 1024
+  const MAX_LINE_CHARS = 65_536
   const parser = createGcodeParser({ filename })
   const decoder = new TextDecoder('utf-8')
   const reader = response.body.getReader()
   let leftover = ''
+  let totalBytes = 0
 
   while (true) {
     const { done, value } = await reader.read()
     if (done) break
+    totalBytes += value?.byteLength ?? 0
+    if (totalBytes > MAX_STREAM_BYTES) {
+      await reader.cancel().catch(() => {})
+      throw new Error('G-Code-Datei überschreitet das Vorschau-Limit von 150 MB.')
+    }
     const text = leftover + decoder.decode(value, { stream: true })
     let start = 0
     for (let i = 0; i < text.length; i++) {
@@ -634,6 +645,9 @@ export async function fetchGcodeMeshBinary({ printer, filename, cacheKey = filen
       }
     }
     leftover = text.slice(start)
+    if (leftover.length > MAX_LINE_CHARS) {
+      leftover = leftover.slice(0, MAX_LINE_CHARS)
+    }
   }
   leftover += decoder.decode()
   if (leftover) parser.feedLine(leftover)

@@ -229,6 +229,25 @@ function blockReason({ capKey = null, requireHomed = false, allowWhenBatch = fal
   if (props.status?.klipperState !== 'ready') return 'Klipper ist nicht bereit.'
   if (isPrintBlocked.value) return 'Kalibrierung ist während eines aktiven oder pausierten Drucks gesperrt.'
   if (props.pending || (!allowWhenBatch && hasActiveJob.value)) return 'Ein anderer Befehl läuft noch.'
+  if (!allowWhenBatch && props.status?.loadWatchActive) {
+    return 'Einlegehilfe ist scharf. Zuerst mit „Fertig“ beenden.'
+  }
+  if (!allowWhenBatch && props.status?.isToolchanger) {
+    if (props.status.detectionConflict) return 'Werkzeugerkennung prüfen.'
+    if (props.status.toolchangerState === 'error') {
+      return 'Toolchanger ist im Fehlerzustand. Zuerst initialisieren oder Fehler beheben.'
+    }
+    if (props.status.toolchangerState === 'changing') {
+      return 'Werkzeugwechsel läuft gerade. Bitte warten.'
+    }
+    const isPreInitCap = capKey === 'nudgeRing' || capKey === 'nudgeAll'
+    if (props.status.detectionMismatch && !(isPreInitCap && props.status.homingCanInitialize)) {
+      return 'Werkzeugerkennung prüfen.'
+    }
+    if (requireHomed && props.status.active == null) {
+      return 'Kein Werkzeug aufgenommen. Zuerst ein Werkzeug aufnehmen.'
+    }
+  }
   if (capKey && !data.value?.capabilities?.[capKey]) return 'Makro auf diesem Drucker nicht konfiguriert.'
   if (requireHomed && !isHomedXyz.value) return 'Zuerst alle Achsen homen.'
   return ''
@@ -647,7 +666,7 @@ onMounted(() => {
               <button
                 type="button"
                 class="confirm-button"
-                @click="runAction({ action: 'calibrate_nozzle_expansion', tool: Number(selectedTool) }, { capKey: 'nozzleExpansion' })"
+                @click="runAction({ action: 'calibrate_nozzle_expansion', tool: Number(selectedTool) }, { capKey: 'nozzleExpansion', requireHomed: true })"
               >
                 {{ t('Ausdehnung für T{0} messen?', [selectedTool]) }}
               </button>
@@ -657,9 +676,9 @@ onMounted(() => {
               v-else
               type="button"
               class="subtle-button"
-              :disabled="!!blockReason({ capKey: 'nozzleExpansion' })"
-              :title="t(blockReason({ capKey: 'nozzleExpansion' }) || 'Thermischen Düsen-Ausdehnungskoeffizienten messen')"
-              @click="requestConfirm('nozzle_exp', { capKey: 'nozzleExpansion' })"
+              :disabled="!!blockReason({ capKey: 'nozzleExpansion', requireHomed: true })"
+              :title="t(blockReason({ capKey: 'nozzleExpansion', requireHomed: true }) || 'Thermischen Düsen-Ausdehnungskoeffizienten messen')"
+              @click="requestConfirm('nozzle_exp', { capKey: 'nozzleExpansion', requireHomed: true })"
             >
               {{ t('Düsen-Ausdehnung') }}
             </button>
@@ -1037,7 +1056,7 @@ onMounted(() => {
             <button
               type="button"
               class="confirm-button"
-              @click="runAction({ action: 'calibrate_gantry_twist' }, { capKey: 'gantryTwist' })"
+              @click="runAction({ action: 'calibrate_gantry_twist' }, { capKey: 'gantryTwist', requireHomed: true })"
             >
               {{ t('Gantry-Twist (9 Punkte) messen?') }}
             </button>
@@ -1047,9 +1066,9 @@ onMounted(() => {
             v-else
             type="button"
             class="subtle-button"
-            :disabled="!!blockReason({ capKey: 'gantryTwist' })"
-            :title="t(blockReason({ capKey: 'gantryTwist' }) || 'Gantry-Verwindung an 9 Punkten messen')"
-            @click="requestConfirm('gantry_twist', { capKey: 'gantryTwist' })"
+            :disabled="!!blockReason({ capKey: 'gantryTwist', requireHomed: true })"
+            :title="t(blockReason({ capKey: 'gantryTwist', requireHomed: true }) || 'Gantry-Verwindung an 9 Punkten messen')"
+            @click="requestConfirm('gantry_twist', { capKey: 'gantryTwist', requireHomed: true })"
           >
             {{ t('Gantry-Twist messen') }}
           </button>
@@ -1058,7 +1077,7 @@ onMounted(() => {
             <button
               type="button"
               class="confirm-button"
-              @click="runAction({ action: 'calibrate_beacon_poke' }, { capKey: 'beaconPoke' })"
+              @click="runAction({ action: 'calibrate_beacon_poke' }, { capKey: 'beaconPoke', requireHomed: true })"
             >
               {{ t('Beacon Poke-Test starten?') }}
             </button>
@@ -1068,9 +1087,9 @@ onMounted(() => {
             v-else
             type="button"
             class="subtle-button"
-            :disabled="!!blockReason({ capKey: 'beaconPoke' })"
-            :title="t(blockReason({ capKey: 'beaconPoke' }) || 'Kontakt-Genauigkeit mit mehreren Proben testen')"
-            @click="requestConfirm('beacon_poke', { capKey: 'beaconPoke' })"
+            :disabled="!!blockReason({ capKey: 'beaconPoke', requireHomed: true })"
+            :title="t(blockReason({ capKey: 'beaconPoke', requireHomed: true }) || 'Kontakt-Genauigkeit mit mehreren Proben testen')"
+            @click="requestConfirm('beacon_poke', { capKey: 'beaconPoke', requireHomed: true })"
           >
             {{ t('Beacon Poke-Test') }}
           </button>

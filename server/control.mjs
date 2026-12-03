@@ -30,7 +30,9 @@ const finite = value => typeof value === 'number' && Number.isFinite(value)
 
 export function findChamberController(raw = {}, config = null) {
   const cfg = config ?? raw.configfile?.settings ?? raw.configfile?.config ?? {}
-  const keys = new Set([...Object.keys(cfg), ...Object.keys(raw)])
+  // Prefer runtime `raw` keys before lowercased `cfg` keys so case-sensitive Klipper object names
+  // (e.g. `heater_generic Chamber`) preserve their exact casing for G-code commands.
+  const keys = new Set([...Object.keys(raw), ...Object.keys(cfg)])
   // Prefer an explicit heater_generic chamber heater first
   for (const key of keys) {
     const m = /^heater_generic\s+([A-Za-z0-9_-]+)$/i.exec(key)
@@ -307,30 +309,38 @@ export function commandFor(input, raw) {
     }
     const macroUpper = input.name.toUpperCase()
     const macroGcode = String(cfg[matchedKey]?.gcode ?? '')
-    const isRecoveryMacro = /^(?:INITIALIZE_TOOLCHANGER|STOP_CRASH_DETECTION|CANCEL_PRINT|RESUME)$/i.test(macroUpper)
-    if (printState === 'paused') {
+    const isRecoveryMacro = /^(?:INITIALIZE_TOOLCHANGER|STOP_CRASH_DETECTION|CANCEL_PRINT)$/i.test(macroUpper)
+    if (printState === 'paused' && macroUpper !== 'CANCEL_PRINT') {
       const dangerousPausedName =
-        /^(?:G28|G32|QUAD_GANTRY_LEVEL|FINE_QUAD_GANTRY_LEVEL|Z_TILT_ADJUST|BED_MESH_CALIBRATE|PRINT_START|START_PRINT|HOME_.*|NUDGE_.*|BEACON_CALIBRATE.*|BEACON_POKE.*|BEACON_MEASURE.*|SHAPER_CALIBRATE.*|AXES_SHAPER.*|COMPARE_BELTS.*|CREATE_VIBRATIONS.*|BED_SCREWS_ADJUST|SCREWS_TILT_CALCULATE|PROBE_CALIBRATE|Z_ENDSTOP_CALIBRATE)$/i.test(
+        /^(?:G28|G32|CG28|M84|M18|DISABLE_MOTORS|SAVE_CONFIG|FIRMWARE_RESTART|RESTART|QUAD_GANTRY_LEVEL|FINE_QUAD_GANTRY_LEVEL|Z_TILT_ADJUST|BED_MESH_CALIBRATE|PRINT_START|START_PRINT|PRINT_END|END_PRINT|PARK_TOOLHEAD|PICKUP_TOOL|T[0-7]|HOME_.*|NUDGE_.*|BEACON_CALIBRATE.*|BEACON_AUTO_CALIBRATE.*|BEACON_POKE.*|BEACON_MEASURE.*|SHAPER_CALIBRATE.*|AXES_SHAPER.*|COMPARE_BELTS.*|CREATE_VIBRATIONS.*|BED_SCREWS_ADJUST|SCREWS_TILT_CALCULATE|PROBE_CALIBRATE|Z_ENDSTOP_CALIBRATE|TEST_SPEED|PID_CALIBRATE.*)$/i.test(
           macroUpper,
         )
-      const dangerousPausedBody = /\b(?:G28|QUAD_GANTRY_LEVEL|Z_TILT_ADJUST|BED_MESH_CALIBRATE)\b/i.test(macroGcode)
+      const dangerousPausedBody =
+        /\b(?:G28|G32|CG28|M84|M18|DISABLE_MOTORS|SAVE_CONFIG|FIRMWARE_RESTART|RESTART|QUAD_GANTRY_LEVEL|Z_TILT_ADJUST|BED_MESH_CALIBRATE|PID_CALIBRATE|SHAPER_CALIBRATE|PARK_TOOLHEAD|PICKUP_TOOL|BEACON_AUTO_CALIBRATE)\b/i.test(
+          macroGcode,
+        )
       if (dangerousPausedName || dangerousPausedBody) {
-        fail(`Makro ${macroUpper} (Homing/Leveling/Start) ist während einer Druckpause gesperrt.`, 409)
+        fail(`Makro ${macroUpper} (Homing/Leveling/Start/Neustart) ist während einer Druckpause gesperrt.`, 409)
       }
     }
     const tcMacro = raw.toolchanger
-    if (tcMacro && !isRecoveryMacro) {
+    if (tcMacro) {
       const tcMacroCount = detectToolCount(raw)
       const conflict =
         Array.from({ length: tcMacroCount }, (_, id) => raw[`tool T${id}`]?.detect_state === 1).filter(Boolean).length > 1
-      if (conflict) {
+      if (conflict && !/^(?:STOP_CRASH_DETECTION|CANCEL_PRINT)$/i.test(macroUpper)) {
         fail('Mehrere Werkzeuge melden eine Verbindung. Erkennung prüfen.', 409)
       }
-      if (tcMacro.status === 'error') {
-        fail('Toolchanger ist im Fehlerzustand. Zuerst initialisieren oder Fehler beheben.', 409)
-      }
-      if (tcMacro.has_detection && tcMacro.tool_number !== tcMacro.detected_tool_number) {
-        fail('Werkzeugerkennung stimmt nicht mit dem aktiven Werkzeug überein.', 409)
+      if (!isRecoveryMacro) {
+        if (tcMacro.status === 'error') {
+          fail('Toolchanger ist im Fehlerzustand. Zuerst initialisieren oder Fehler beheben.', 409)
+        }
+        if (tcMacro.status === 'changing') {
+          fail('Werkzeugwechsel läuft gerade. Bitte warten.', 409)
+        }
+        if (tcMacro.has_detection && tcMacro.tool_number !== tcMacro.detected_tool_number) {
+          fail('Werkzeugerkennung stimmt nicht mit dem aktiven Werkzeug überein.', 409)
+        }
       }
     }
     const paramParts = []
@@ -485,6 +495,9 @@ export function commandFor(input, raw) {
   }
 
   if (action === 'temperature_all') {
+    if (raw['gcode_macro LOAD_WATCH']?.active === 1) {
+      fail('Einlegehilfe ist scharf. Zuerst mit Fertig beenden.', 409)
+    }
     const limits = capabilities(raw)
     if (limits.toolCount <= 1) {
       fail('Gemeinsames Heizen ist nur bei mehreren Werkzeugen verfügbar.', 409)
@@ -540,12 +553,28 @@ export function commandFor(input, raw) {
   }
   if (
     motion &&
+    tc?.status === 'changing' &&
+    action !== 'motors_off'
+  ) {
+    fail('Werkzeugwechsel läuft gerade. Bitte warten.', 409)
+  }
+  if (
+    motion &&
     tc?.has_detection &&
     tc.tool_number !== tc.detected_tool_number &&
     !(action === 'home' && canHomeBeforeInitialization(raw))
   ) {
     fail('Werkzeugerkennung stimmt nicht mit dem aktiven Werkzeug überein.', 409)
   }
+  const tcEmptyShuttle =
+    Boolean(tc) &&
+    (tc.tool_number === -1 || tc.tool_number === null) &&
+    !(
+      action === 'home' &&
+      canHomeBeforeInitialization(raw) &&
+      Number.isInteger(tc.detected_tool_number) &&
+      tc.detected_tool_number >= 0
+    )
 
   let script
   let label
@@ -553,6 +582,9 @@ export function commandFor(input, raw) {
 
   if (action === 'home') {
     if (!['all', 'xy', 'x', 'y', 'z'].includes(input.axis)) fail('Ungültige Homing-Achse.')
+    if ((input.axis === 'all' || input.axis === 'z') && tcEmptyShuttle) {
+      fail('Kein Werkzeug aufgenommen. Für Z-Homing muss ein Werkzeug aktiv sein.', 409)
+    }
     if (input.axis === 'z') requireAxes('xy')
     script = input.axis === 'all' ? 'G28' : input.axis === 'xy' ? 'G28 X Y' : `G28 ${input.axis.toUpperCase()}`
     label = input.axis === 'all' ? 'Alle Achsen homen' : input.axis === 'xy' ? 'X + Y homen' : `${input.axis.toUpperCase()} homen`
@@ -567,7 +599,8 @@ export function commandFor(input, raw) {
     const min = raw.toolhead?.axis_minimum?.[i]
     const max = raw.toolhead?.axis_maximum?.[i]
     if (![position, min, max].every(finite)) fail('Achsenposition oder Verfahrgrenzen unbekannt.', 409)
-    if (position + input.distance < min || position + input.distance > max) {
+    const effectiveMin = input.axis === 'z' ? Math.max(0, min) : min
+    if (position + input.distance < effectiveMin || position + input.distance > max) {
       fail('Dieser Schritt überschreitet den Verfahrbereich.', 409)
     }
     const axis = input.axis.toUpperCase()
@@ -583,11 +616,12 @@ export function commandFor(input, raw) {
     const min = raw.toolhead?.axis_minimum?.[i]
     const max = raw.toolhead?.axis_maximum?.[i]
     if (![min, max].every(finite)) fail('Achsenposition oder Verfahrgrenzen unbekannt.', 409)
-    if (input.target < min || input.target > max) {
+    const effectiveMin = input.axis === 'z' ? Math.max(0, min) : min
+    if (input.target < effectiveMin || input.target > max) {
       fail('Dieser Schritt überschreitet den Verfahrbereich.', 409)
     }
     const target = Number(input.target.toFixed(3)) || 0
-    if (target < min || target > max) {
+    if (target < effectiveMin || target > max) {
       fail('Dieser Schritt überschreitet den Verfahrbereich.', 409)
     }
     // UI displays & validates machine coordinates (toolhead.position), while G90 G1 uses G-code coordinates
@@ -643,6 +677,9 @@ export function commandFor(input, raw) {
     script = `SET_HEATER_TEMPERATURE HEATER=${gcodeHeater} TARGET=${input.target}`
     label = `${heaterLabel} auf ${input.target} °C`
   } else if (action === 'preheat') {
+    if (raw['gcode_macro LOAD_WATCH']?.active === 1) {
+      fail('Einlegehilfe ist scharf. Zuerst mit Fertig beenden.', 409)
+    }
     if (printState === 'printing') {
       fail('Vorheiz-Presets sind während eines aktiven Drucks gesperrt.', 409)
     }
@@ -753,12 +790,16 @@ export function commandFor(input, raw) {
     script = cfg['gcode_macro disable_motors'] ? 'DISABLE_MOTORS' : 'M84'
     label = 'Motoren lösen'
   } else if (action === 'z_tilt') {
+    if (tcEmptyShuttle) fail('Kein Werkzeug aufgenommen. Für Z-Tilt muss ein Werkzeug aktiv sein.', 409)
     requireAxes('xyz')
     if (!capabilities(raw).zTilt) fail('Z-Tilt ist nicht konfiguriert.', 409)
     script = 'Z_TILT_ADJUST'
     label = 'Z-Tilt ausrichten'
     asyncJob = true
   } else {
+    if (tcEmptyShuttle) {
+      fail('Kein Werkzeug aufgenommen. Für Leveling/Bettvermessung muss ein Werkzeug aktiv sein.', 409)
+    }
     requireAxes('xyz')
     if (!capabilities(raw)[action]) fail('Diese Kalibrierung ist nicht konfiguriert.', 409)
     script = action === 'qgl' ? 'QUAD_GANTRY_LEVEL' : 'BED_MESH_CALIBRATE'

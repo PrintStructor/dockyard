@@ -7,6 +7,9 @@ const props = defineProps({
   spoolman: { type: Object, required: true },
   online: { type: Boolean, default: false },
   canWrite: { type: Boolean, default: true },
+  tool: { type: Number, default: null },
+  selectedSpool: { type: Object, default: null },
+  compact: { type: Boolean, default: false },
 })
 
 const emit = defineEmits(['changed'])
@@ -21,7 +24,13 @@ const query = ref('')
 const spools = ref([])
 const error = ref('')
 
-const activeSpool = computed(() => props.spoolman?.activeSpool ?? null)
+const isToolScoped = computed(() => Number.isInteger(props.tool) && props.tool >= 0)
+const activeSpool = computed(() => {
+  if (isToolScoped.value) {
+    return props.selectedSpool ?? props.spoolman?.toolSpools?.[props.tool] ?? null
+  }
+  return props.spoolman?.activeSpool ?? null
+})
 const interactive = computed(() => props.online && props.canWrite)
 
 const formatGrams = value =>
@@ -31,7 +40,7 @@ const formatGrams = value =>
 
 const pillLabel = computed(() => {
   const s = activeSpool.value
-  if (!s) return t('Spoolman · keine Spule')
+  if (!s) return isToolScoped.value ? t('Spule zuweisen') : t('Spoolman · keine Spule')
   const parts = []
   if (s.material) parts.push(s.material)
   if (s.name) parts.push(s.name)
@@ -85,7 +94,7 @@ async function selectSpool(spoolId) {
         'Content-Type': 'application/json',
         'X-Cockpit-Request': '1',
       },
-      body: JSON.stringify({ spoolId }),
+      body: JSON.stringify(isToolScoped.value ? { spoolId, tool: props.tool } : { spoolId }),
       signal: AbortSignal.timeout(7000),
     })
     const data = await res.json().catch(() => ({}))
@@ -123,15 +132,15 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div ref="rootEl" class="spoolman-wrap">
+  <div ref="rootEl" class="spoolman-wrap" :class="{ compact }">
     <button
       ref="triggerEl"
       type="button"
       class="spoolman-pill"
-      :class="{ empty: !activeSpool, readonly: !interactive }"
+      :class="{ empty: !activeSpool, readonly: !interactive, compact }"
       aria-haspopup="dialog"
       :aria-expanded="open"
-      :aria-label="t('Spoolman-Spule auswählen')"
+      :aria-label="isToolScoped ? t('Spoolman-Spule für T{0} auswählen', [tool]) : t('Spoolman-Spule auswählen')"
       @click="togglePopover"
     >
       <span
@@ -146,9 +155,17 @@ onBeforeUnmount(() => {
       <ChevronDown :size="13" class="spoolman-chevron" :class="{ open }" />
     </button>
 
-    <div v-if="open" class="spoolman-popover" role="dialog" :aria-label="t('Aktive Spoolman-Spule')">
+    <div
+      v-if="open"
+      class="spoolman-popover"
+      :class="{ 'align-right': compact }"
+      role="dialog"
+      :aria-label="isToolScoped ? t('Spoolman-Spule für T{0}', [tool]) : t('Aktive Spoolman-Spule')"
+    >
       <div class="spoolman-popover-head">
-        <span class="spoolman-popover-title"><Disc :size="13" />Spoolman</span>
+        <span class="spoolman-popover-title">
+          <Disc :size="13" />{{ isToolScoped ? `Spoolman · T${tool}` : 'Spoolman' }}
+        </span>
         <button
           v-if="activeSpool && interactive"
           type="button"

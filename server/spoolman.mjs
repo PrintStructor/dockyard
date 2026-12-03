@@ -86,6 +86,35 @@ function emptyState() {
   return { available: false, connected: false, spoolId: null, activeSpool: null }
 }
 
+function withOptionalToolSpools(base, toolSpools) {
+  return toolSpools && Object.keys(toolSpools).length > 0 ? { ...base, toolSpools } : base
+}
+
+function normalizeToolSpoolIds(raw) {
+  const out = {}
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out
+  for (const [k, v] of Object.entries(raw)) {
+    if (!/^[0-7]$/.test(k)) continue
+    const id = Number(v)
+    if (Number.isInteger(id) && id >= 1) out[Number(k)] = id
+  }
+  return out
+}
+
+async function fetchToolSpoolIdMap(baseUrl, fetchImpl) {
+  try {
+    const res = await fetchImpl(`${baseUrl}/server/database/item?namespace=dockyard&key=tool_spools`, {
+      signal: AbortSignal.timeout(4000),
+      redirect: 'error',
+    })
+    if (!res?.ok) return {}
+    const data = await res.json().catch(() => null)
+    return normalizeToolSpoolIds(data?.result?.value)
+  } catch {
+    return {}
+  }
+}
+
 async function fetchSpoolById(baseUrl, spoolId, fetchImpl) {
   const response = await fetchImpl(`${baseUrl}/server/spoolman/proxy`, {
     method: 'POST',
@@ -94,7 +123,7 @@ async function fetchSpoolById(baseUrl, spoolId, fetchImpl) {
     signal: AbortSignal.timeout(5000),
     redirect: 'error',
   })
-  if (!response.ok) return null
+  if (!response?.ok) return null
   const data = await response.json().catch(() => null)
   return normalizeSpool(data?.result ?? data)
 }
@@ -106,6 +135,8 @@ export function createSpoolmanReader(printerOrGetter, fetchImpl = fetch, onUpdat
   let nextPollAt = 0
   let detailFetchedAt = 0
   let detailSpoolId = null
+  let toolDetailFetchedAt = 0
+  let toolSpoolCache = new Map()
   let pending = false
   let version = 0
 
@@ -124,6 +155,8 @@ export function createSpoolmanReader(printerOrGetter, fetchImpl = fetch, onUpdat
     nextPollAt = 0
     detailFetchedAt = 0
     detailSpoolId = null
+    toolDetailFetchedAt = 0
+    toolSpoolCache = new Map()
     state = emptyState()
     signature = JSON.stringify(state)
   }
@@ -131,6 +164,7 @@ export function createSpoolmanReader(printerOrGetter, fetchImpl = fetch, onUpdat
   function invalidate() {
     nextPollAt = 0
     detailFetchedAt = 0
+    toolDetailFetchedAt = 0
   }
 
   function setActive({ spoolId = null, activeSpool = null } = {}) {
@@ -140,12 +174,72 @@ export function createSpoolmanReader(printerOrGetter, fetchImpl = fetch, onUpdat
     detailSpoolId = spoolId
     detailFetchedAt = spoolId != null ? now : 0
     nextPollAt = now + STATUS_TTL_MS
-    apply({
-      available: true,
-      connected: true,
-      spoolId,
-      activeSpool,
-    })
+    if (spoolId != null && activeSpool) toolSpoolCache.set(spoolId, activeSpool)
+    apply(
+      withOptionalToolSpools(
+        {
+          available: true,
+          connected: true,
+          spoolId,
+          activeSpool,
+        },
+        state.toolSpools,
+      ),
+    )
+  }
+
+  function setToolSpool({ tool, spoolId = null, spool = null, syncGlobal = false } = {}) {
+    if (!Number.isInteger(tool) || tool < 0 || tool > 7) return
+    version++
+    pending = false
+    const now = Date.now()
+    const nextMap = { ...(state.toolSpools ?? {}) }
+    if (spoolId != null && spool) {
+      toolSpoolCache.set(spoolId, spool)
+      nextMap[tool] = spool
+    } else {
+      delete nextMap[tool]
+    }
+    toolDetailFetchedAt = now
+    nextPollAt = now + STATUS_TTL_MS
+    const nextState = withOptionalToolSpools(
+      {
+        available: true,
+        connected: true,
+        spoolId: syncGlobal ? spoolId : state.spoolId,
+        activeSpool: syncGlobal ? spool : state.activeSpool,
+      },
+      nextMap,
+    )
+    if (syncGlobal) {
+      detailSpoolId = spoolId
+      detailFetchedAt = spoolId != null ? now : 0
+    }
+    apply(nextState)
+  }
+
+  async function resolveToolSpools(base, idMap, now, requestVersion) {
+    const entries = Object.entries(idMap)
+    if (!entries.length) return {}
+    const needsRefresh = now - toolDetailFetchedAt >= DETAIL_TTL_MS
+    const uniqueIds = [...new Set(entries.map(([, id]) => id))]
+    const toFetch = uniqueIds.filter(id => needsRefresh || !toolSpoolCache.has(id))
+    if (toFetch.length > 0) {
+      await Promise.all(
+        toFetch.map(async id => {
+          const detail = await fetchSpoolById(base, id, fetchImpl).catch(() => null)
+          if (detail) toolSpoolCache.set(id, detail)
+        }),
+      )
+      if (requestVersion !== version) return null
+      toolDetailFetchedAt = Date.now()
+    }
+    const resolved = {}
+    for (const [toolKey, id] of entries) {
+      const detail = toolSpoolCache.get(id)
+      if (detail) resolved[Number(toolKey)] = detail
+    }
+    return resolved
   }
 
   async function poll(requestVersion) {
@@ -183,24 +277,30 @@ export function createSpoolmanReader(printerOrGetter, fetchImpl = fetch, onUpdat
         return
       }
 
-      if (spoolId == null) {
-        nextPollAt = now + STATUS_TTL_MS
+      const idMap = await fetchToolSpoolIdMap(base, fetchImpl)
+      if (requestVersion !== version) return
+
+      let activeSpool = null
+      if (spoolId != null) {
+        activeSpool = state.activeSpool
+        const needsDetail = detailSpoolId !== spoolId || now - detailFetchedAt >= DETAIL_TTL_MS || !activeSpool
+        if (needsDetail) {
+          activeSpool = await fetchSpoolById(base, spoolId, fetchImpl)
+          if (requestVersion !== version) return
+          detailSpoolId = spoolId
+          detailFetchedAt = Date.now()
+        }
+        if (activeSpool) toolSpoolCache.set(spoolId, activeSpool)
+      } else {
         detailSpoolId = null
         detailFetchedAt = 0
-        apply({ available: true, connected: true, spoolId: null, activeSpool: null })
-        return
       }
 
-      let activeSpool = state.activeSpool
-      const needsDetail = detailSpoolId !== spoolId || now - detailFetchedAt >= DETAIL_TTL_MS || !activeSpool
-      if (needsDetail) {
-        activeSpool = await fetchSpoolById(base, spoolId, fetchImpl)
-        if (requestVersion !== version) return
-        detailSpoolId = spoolId
-        detailFetchedAt = Date.now()
-      }
+      const toolSpools = await resolveToolSpools(base, idMap, now, requestVersion)
+      if (toolSpools === null || requestVersion !== version) return
+
       nextPollAt = Date.now() + STATUS_TTL_MS
-      apply({ available: true, connected: true, spoolId, activeSpool })
+      apply(withOptionalToolSpools({ available: true, connected: true, spoolId, activeSpool }, toolSpools))
     } catch {
       if (requestVersion !== version) return
       nextPollAt = Date.now() + STATUS_TTL_MS
@@ -219,7 +319,7 @@ export function createSpoolmanReader(printerOrGetter, fetchImpl = fetch, onUpdat
     return state
   }
 
-  return { read, invalidate, setActive, reset }
+  return { read, invalidate, setActive, setToolSpool, reset }
 }
 
 export async function fetchSpoolmanList(printerUrl, fetchImpl = fetch) {
@@ -303,4 +403,54 @@ export async function setActiveSpoolmanSpool(printerUrl, spoolId, fetchImpl = fe
 
   const activeSpool = cleanId != null ? await fetchSpoolById(printerUrl, cleanId, fetchImpl) : null
   return { spoolId: cleanId, activeSpool }
+}
+
+export async function setToolSpoolmanSpool(
+  printerUrl,
+  toolId,
+  spoolId,
+  fetchImpl = fetch,
+  { syncGlobal = false } = {},
+) {
+  const tool = Number(toolId)
+  if (!Number.isInteger(tool) || tool < 0 || tool > 7) {
+    throw new ControlError('Ungültiges Werkzeug (0–7 erwartet).', 400)
+  }
+  let cleanId = null
+  if (spoolId !== null && spoolId !== undefined && spoolId !== '') {
+    const parsed = Number(spoolId)
+    if (!Number.isInteger(parsed) || parsed < 1) {
+      throw new ControlError('Ungültige Spulen-ID (positive Ganzzahl oder null erwartet).', 400)
+    }
+    cleanId = parsed
+  }
+
+  const currentMap = await fetchToolSpoolIdMap(printerUrl, fetchImpl)
+  const nextMap = { ...currentMap }
+  if (cleanId != null) nextMap[tool] = cleanId
+  else delete nextMap[tool]
+
+  const saveRes = await fetchImpl(`${printerUrl}/server/database/item`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ namespace: 'dockyard', key: 'tool_spools', value: nextMap }),
+    signal: AbortSignal.timeout(5000),
+    redirect: 'error',
+  })
+  if (!saveRes?.ok) {
+    throw new ControlError(`Werkzeug-Spule konnte nicht gespeichert werden (HTTP ${saveRes?.status ?? 502}).`, 502)
+  }
+
+  let spool = null
+  if (syncGlobal) {
+    try {
+      const synced = await setActiveSpoolmanSpool(printerUrl, cleanId, fetchImpl)
+      spool = synced.activeSpool
+    } catch {
+      spool = cleanId != null ? await fetchSpoolById(printerUrl, cleanId, fetchImpl) : null
+    }
+  } else {
+    spool = cleanId != null ? await fetchSpoolById(printerUrl, cleanId, fetchImpl) : null
+  }
+  return { tool, spoolId: cleanId, spool, syncGlobal }
 }

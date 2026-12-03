@@ -2,6 +2,8 @@
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import {
   AlertTriangle,
+  ArrowUpRight,
+  Bell,
   Check,
   Cpu,
   HardDrive,
@@ -13,6 +15,7 @@ import {
   CameraOff,
   Camera,
   Copy,
+  X,
   Zap,
 } from '@lucide/vue'
 import { t, locale } from '../i18n.mjs'
@@ -29,9 +32,11 @@ const props = defineProps({
   loadingOverview: Boolean,
   overviewError: { type: String, default: '' },
   time: { type: String, default: '' },
+  canWrite: { type: Boolean, default: true },
+  announcements: { type: Array, default: () => [] },
 })
 
-const emit = defineEmits(['refresh-overview', 'restarted'])
+const emit = defineEmits(['refresh-overview', 'restarted', 'announcements-changed'])
 
 const confirmingTarget = ref('')
 const restartingTarget = ref('')
@@ -41,9 +46,54 @@ const powerDevices = ref([])
 const powerBusy = ref('')
 const powerError = ref('')
 const confirmPowerOff = ref('')
+const localAnnouncements = ref([])
+const dismissingId = ref('')
+const announcementError = ref('')
 let confirmTimer = null
 let copyTimer = null
 let powerConfirmTimer = null
+
+const visibleAnnouncements = computed(() => {
+  const src = localAnnouncements.value.length ? localAnnouncements.value : props.announcements
+  return (Array.isArray(src) ? src : []).filter(item => item && !item.dismissed)
+})
+
+async function fetchAnnouncements() {
+  try {
+    const res = await fetch('/api/system/announcements', { signal: AbortSignal.timeout(6000) })
+    if (!res.ok) return
+    const data = await res.json().catch(() => null)
+    if (data && Array.isArray(data.entries)) {
+      localAnnouncements.value = data.entries
+      emit('announcements-changed', data.entries)
+    }
+  } catch {
+    // Announcements endpoint is optional
+  }
+}
+
+async function dismissAnnouncement(entryId) {
+  if (!props.canWrite || !props.moonrakerOnline || !entryId || dismissingId.value) return
+  dismissingId.value = entryId
+  announcementError.value = ''
+  try {
+    const res = await fetch('/api/system/announcements', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Cockpit-Request': '1' },
+      body: JSON.stringify({ entryId }),
+      signal: AbortSignal.timeout(7000),
+    })
+    const data = await res.json().catch(() => ({}))
+    if (!res.ok) throw new Error(data.error || 'Meldung konnte nicht verworfen werden.')
+    const next = visibleAnnouncements.value.filter(item => item.entryId !== entryId)
+    localAnnouncements.value = next
+    emit('announcements-changed', next)
+  } catch (err) {
+    announcementError.value = err.message || 'Meldung konnte nicht verworfen werden.'
+  } finally {
+    dismissingId.value = ''
+  }
+}
 
 const kioskUrl = computed(() => {
   if (typeof globalThis.location === 'undefined') return '?display=1'
@@ -134,6 +184,7 @@ async function triggerHostAction(action) {
 
 onMounted(() => {
   fetchPowerDevices()
+  fetchAnnouncements()
 })
 
 async function copyKioskUrl() {
@@ -313,6 +364,65 @@ const hostCaption = computed(() => {
 
 <template>
   <div class="system-overview-stack">
+    <section
+      v-if="visibleAnnouncements.length"
+      class="system-panel announcements-panel"
+      :aria-label="t('Moonraker-Meldungen')"
+    >
+      <div class="system-panel-head" style="margin-bottom: 10px">
+        <div>
+          <h2 class="announcements-title">
+            <Bell :size="16" />{{ t('Moonraker-Meldungen') }}
+            <span class="status-pill amber">{{ visibleAnnouncements.length }}</span>
+          </h2>
+          <p>{{ t('System- und Update-Hinweise direkt von Moonraker.') }}</p>
+        </div>
+        <button type="button" class="subtle-button" @click="fetchAnnouncements">
+          <RefreshCw :size="13" />{{ t('Aktualisieren') }}
+        </button>
+      </div>
+      <p v-if="announcementError" class="system-inline-error" role="alert">{{ t(announcementError) }}</p>
+      <ul class="announcements-list">
+        <li
+          v-for="item in visibleAnnouncements"
+          :key="item.entryId"
+          class="announcement-item"
+          :class="{ high: item.priority === 'high' }"
+        >
+          <div class="announcement-copy">
+            <div class="announcement-head">
+              <span class="status-pill" :class="item.priority === 'high' ? 'amber' : 'muted'">
+                {{ item.priority === 'high' ? t('Wichtig') : item.source || 'Moonraker' }}
+              </span>
+              <strong>{{ item.title }}</strong>
+            </div>
+            <p v-if="item.description">{{ item.description }}</p>
+          </div>
+          <div class="announcement-actions">
+            <a
+              v-if="item.url"
+              class="subtle-button"
+              :href="item.url"
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              {{ t('Details') }}<ArrowUpRight :size="13" />
+            </a>
+            <button
+              v-if="canWrite"
+              type="button"
+              class="subtle-button"
+              :disabled="!moonrakerOnline || dismissingId === item.entryId"
+              :title="t('Meldung verwerfen')"
+              @click="dismissAnnouncement(item.entryId)"
+            >
+              <X :size="13" />{{ t('Verwerfen') }}
+            </button>
+          </div>
+        </li>
+      </ul>
+    </section>
+
     <div class="system-metrics-wrap">
       <div class="system-metrics-strip" :aria-label="t('Host-Kennzahlen')">
         <template v-if="loadingOverview && !overview">

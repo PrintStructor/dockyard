@@ -80,12 +80,35 @@ const heaterMax = computed(() => {
     : limits?.[activeToolId.value]
 })
 
+const chamberHeaterCap = computed(() => props.status?.capabilities?.chamberHeater ?? null)
+
+const isMixedPreset = preset => {
+  if (!Array.isArray(preset?.tools) || preset.tools.length <= 1) return false
+  const first = preset.tools[0] ?? null
+  return preset.tools.some(val => (val ?? null) !== first)
+}
+
 const presetTarget = preset =>
   allTools.value
-    ? preset.tools.every(value => value === preset.tools[0])
-      ? preset.tools[0]
-      : null
+    ? isMixedPreset(preset)
+      ? null
+      : preset.tools?.[0] ?? null
     : preset.tools?.[activeToolId.value] ?? null
+
+const presetDisplayBadge = preset => {
+  if (allTools.value && isMixedPreset(preset)) return t('Mix')
+  const target = presetTarget(preset)
+  return target != null ? `${target} °C` : '—'
+}
+
+const presetButtonEnabled = preset => {
+  if (allTools.value && isMixedPreset(preset)) {
+    const limits = props.status?.capabilities?.toolMax ?? []
+    return preset.tools.some(v => v != null) && preset.tools.every((v, i) => v == null || (limits[i] != null && v <= limits[i]))
+  }
+  const target = presetTarget(preset)
+  return target != null && heaterMax.value != null && target <= heaterMax.value
+}
 
 const liveTarget = id => (id === 'bed' ? props.status?.bed?.target : props.status?.tools?.[id]?.target)
 const draftValue = id => drafts.value[id] ?? (liveTarget(id) == null ? '' : String(Math.round(liveTarget(id))))
@@ -142,27 +165,73 @@ async function applyTarget(id) {
 
 const selectedIds = computed(() => (allTools.value ? toolIds.value : [activeToolId.value]))
 
-function stagePreset(target) {
-  if (target != null) selectedIds.value.forEach(id => { drafts.value[id] = String(target) })
+function stagePreset(targetOrPreset) {
+  if (targetOrPreset && typeof targetOrPreset === 'object') {
+    const preset = targetOrPreset
+    if (allTools.value && isMixedPreset(preset)) {
+      selectedIds.value.forEach(id => {
+        const val = preset.tools?.[id]
+        drafts.value[id] = String(val != null ? Math.round(val) : 0)
+      })
+      return
+    }
+    const target = presetTarget(preset)
+    if (target != null) selectedIds.value.forEach(id => { drafts.value[id] = String(target) })
+    return
+  }
+  if (targetOrPreset != null) selectedIds.value.forEach(id => { drafts.value[id] = String(targetOrPreset) })
 }
 
 const groupReady = computed(
-  () =>
-    selectedIds.value.every(valid) &&
-    selectedIds.value.some(dirty) &&
-    selectedIds.value.every(id => Number(draftValue(id)) === Number(draftValue(selectedIds.value[0]))),
+  () => selectedIds.value.every(valid) && selectedIds.value.some(dirty),
 )
 
 async function heatTools() {
   if (!groupReady.value || !enabled.value || (allTools.value && moving.value)) return
   if (!allTools.value) return applyTarget(activeToolId.value)
-  const target = Number(draftValue(0))
   const ids = [...selectedIds.value]
-  const ok = await props.send({ action: 'temperature_all', target })
+  const values = ids.map(id => Number(draftValue(id)))
+  const allUniform = values.every(v => v === values[0])
+  if (allUniform) {
+    const target = values[0]
+    const ok = await props.send({ action: 'temperature_all', target })
+    if (ok) {
+      ids.forEach(id => { submitted.value[id] = target })
+      acknowledgeTargets()
+    }
+    return
+  }
+  const toolsPayload = {}
+  ids.forEach((id, idx) => {
+    toolsPayload[id] = values[idx]
+  })
+  const ok = await props.send({ action: 'preheat', tools: toolsPayload })
   if (ok) {
-    ids.forEach(id => { submitted.value[id] = target })
+    ids.forEach((id, idx) => { submitted.value[id] = values[idx] })
     acknowledgeTargets()
   }
+}
+
+async function applyFullPreset(preset) {
+  if (!enabled.value || isPrinting.value || (toolCount.value > 1 && moving.value)) return
+  const payload = { action: 'preheat' }
+  const limits = props.status?.capabilities?.toolMax ?? []
+  const toolsMap = {}
+  for (let id = 0; id < toolCount.value; id++) {
+    const val = preset.tools?.[id]
+    if (Number.isFinite(val) && limits[id] != null && val <= limits[id]) {
+      toolsMap[id] = Math.round(val)
+    }
+  }
+  if (Object.keys(toolsMap).length) payload.tools = toolsMap
+  if (Number.isFinite(preset.bed) && limitFor('bed') != null && preset.bed <= limitFor('bed')) {
+    payload.bed = Math.round(preset.bed)
+  }
+  if (chamberHeaterCap.value && Number.isFinite(preset.chamber) && preset.chamber > 0 && preset.chamber <= chamberHeaterCap.value.maxTemp) {
+    payload.chamber = Math.round(preset.chamber)
+  }
+  if (!payload.tools && payload.bed == null && payload.chamber == null) return
+  await props.send(payload)
 }
 
 function coolAll() {
@@ -202,17 +271,37 @@ const presetError = ref('')
 const presetEditorOpen = ref(false)
 const presetNameDraft = ref('')
 const presetExtruderDraft = ref(210)
+const presetPerToolMode = ref(false)
+const presetToolDrafts = ref([210, 210, 210, 210, 210, 210])
 const presetBedDraft = ref(60)
+const presetChamberDraft = ref(0)
 const presetSaving = ref(false)
 const presetEditorError = ref('')
 const presetRequest = new AbortController()
 
 function editPresetItem(preset) {
   presetNameDraft.value = preset.name
+  const mixed = !isSingleTool.value && isMixedPreset(preset)
+  presetPerToolMode.value = mixed
   const ext = preset.tools?.[activeToolId.value] ?? preset.tools?.[0]
   presetExtruderDraft.value = Number.isFinite(ext) ? Math.round(ext) : 0
+  presetToolDrafts.value = Array.from({ length: toolCount.value }, (_, id) => {
+    const v = preset.tools?.[id]
+    return Number.isFinite(v) ? Math.round(v) : 0
+  })
   presetBedDraft.value = Number.isFinite(preset.bed) ? Math.round(preset.bed) : 0
+  presetChamberDraft.value = Number.isFinite(preset.chamber) ? Math.round(preset.chamber) : 0
   presetEditorError.value = ''
+}
+
+function togglePresetPerToolMode() {
+  presetPerToolMode.value = !presetPerToolMode.value
+  if (presetPerToolMode.value) {
+    const base = Number.isFinite(Number(presetExtruderDraft.value)) ? Math.round(Number(presetExtruderDraft.value)) : 0
+    presetToolDrafts.value = Array.from({ length: toolCount.value }, (_, id) =>
+      Number.isFinite(Number(presetToolDrafts.value[id])) ? Math.round(Number(presetToolDrafts.value[id])) : base,
+    )
+  }
 }
 
 async function savePreset() {
@@ -221,16 +310,31 @@ async function savePreset() {
   presetSaving.value = true
   presetEditorError.value = ''
   try {
-    const extVal =
-      presetExtruderDraft.value !== '' && presetExtruderDraft.value != null
-        ? Math.round(Number(presetExtruderDraft.value))
-        : null
     const bedVal =
       presetBedDraft.value !== '' && presetBedDraft.value != null ? Math.round(Number(presetBedDraft.value)) : null
+    const body = { action: 'upsert', name, bed: bedVal }
+    if (!isSingleTool.value && presetPerToolMode.value) {
+      body.tools = Array.from({ length: toolCount.value }, (_, id) => {
+        const raw = presetToolDrafts.value[id]
+        return raw !== '' && raw != null ? Math.round(Number(raw)) : 0
+      })
+    } else {
+      body.extruder =
+        presetExtruderDraft.value !== '' && presetExtruderDraft.value != null
+          ? Math.round(Number(presetExtruderDraft.value))
+          : null
+    }
+    if (chamberHeaterCap.value) {
+      body.chamber =
+        presetChamberDraft.value !== '' && presetChamberDraft.value != null
+          ? Math.round(Number(presetChamberDraft.value))
+          : null
+      body.chamberKey = chamberHeaterCap.value.key
+    }
     const res = await fetch('/api/presets', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'X-Cockpit-Request': '1' },
-      body: JSON.stringify({ action: 'upsert', name, extruder: extVal, bed: bedVal }),
+      body: JSON.stringify(body),
       signal: AbortSignal.timeout(8000),
     })
     const data = await res.json().catch(() => ({}))
@@ -404,6 +508,7 @@ watch(motion, allowed => {
 
 <template>
   <section class="operation-layout" :class="{ 'no-cameras': !showCameras }" :aria-label="t('Drucker bedienen')">
+    <p class="control-context" role="status">{{ t(restriction) }}</p>
     <div class="controls-layout">
       <article class="control-panel motion-panel">
         <h2><Move :size="20" />{{ t('Achsen & Bewegung') }}</h2>
@@ -662,7 +767,20 @@ watch(motion, allowed => {
           <div class="single-preset-editor-chips">
             <div v-for="preset in presets" :key="preset.name" class="single-preset-pill-item">
               <button type="button" class="subtle-button" @click="editPresetItem(preset)">
-                {{ preset.name }} · {{ preset.tools?.[activeToolId] ?? preset.tools?.[0] ?? '—' }}/{{ preset.bed ?? '—' }}°
+                {{ preset.name }} ·
+                {{ isMixedPreset(preset) ? t('Mix') : (preset.tools?.[activeToolId] ?? preset.tools?.[0] ?? '—') }}/{{ preset.bed ?? '—' }}°
+                <template v-if="preset.chamber">· K {{ preset.chamber }}°</template>
+              </button>
+              <button
+                v-if="isMixedPreset(preset) || preset.chamber"
+                type="button"
+                class="icon-button"
+                :disabled="!enabled || isPrinting || (toolCount > 1 && moving)"
+                :title="t('Gesamtes Preset {0} direkt vorheizen', [preset.name])"
+                :aria-label="t('Gesamtes Preset {0} direkt vorheizen', [preset.name])"
+                @click="applyFullPreset(preset)"
+              >
+                <Thermometer :size="12" />
               </button>
               <button
                 v-if="!['ABS', 'PLA', 'PETG'].includes(preset.name.toUpperCase())"
@@ -682,11 +800,22 @@ watch(motion, allowed => {
               v-model="presetNameDraft"
               type="text"
               maxlength="32"
-              :placeholder="t('Name (z. B. ASA, TPU)')"
+              :placeholder="t('Name (z. B. ABS+HIPS)')"
               :aria-label="t('Preset-Name')"
               :disabled="presetSaving"
             />
-            <label class="single-preset-num">
+            <button
+              v-if="!isSingleTool"
+              type="button"
+              class="subtle-button preset-per-tool-toggle"
+              :class="{ active: presetPerToolMode }"
+              :aria-pressed="presetPerToolMode"
+              :disabled="presetSaving"
+              @click="togglePresetPerToolMode"
+            >
+              {{ t('Pro Tool') }}
+            </button>
+            <label v-if="!presetPerToolMode || isSingleTool" class="single-preset-num">
               <span>{{ t('Düse') }}</span>
               <input
                 v-model.number="presetExtruderDraft"
@@ -708,9 +837,33 @@ watch(motion, allowed => {
                 :disabled="presetSaving"
               />
             </label>
+            <label v-if="chamberHeaterCap" class="single-preset-num">
+              <span>{{ t('Kammer') }}</span>
+              <input
+                v-model.number="presetChamberDraft"
+                type="number"
+                min="0"
+                :max="chamberHeaterCap.maxTemp"
+                step="5"
+                :disabled="presetSaving"
+              />
+            </label>
             <button type="submit" class="subtle-button" :disabled="presetSaving || !presetNameDraft.trim()">
               <Check :size="13" />{{ t('Speichern') }}
             </button>
+            <div v-if="!isSingleTool && presetPerToolMode" class="preset-tool-grid">
+              <label v-for="id in toolIds" :key="id" class="single-preset-num">
+                <span>T{{ id }}</span>
+                <input
+                  v-model.number="presetToolDrafts[id]"
+                  type="number"
+                  min="0"
+                  :max="limitFor(id) ?? 360"
+                  step="5"
+                  :disabled="presetSaving"
+                />
+              </label>
+            </div>
           </form>
           <p v-if="presetEditorError" class="system-inline-error" style="margin: 0">{{ t(presetEditorError) }}</p>
         </section>
@@ -800,10 +953,10 @@ watch(motion, allowed => {
               v-for="preset in presets"
               :key="preset.name"
               type="button"
-              :disabled="presetTarget(preset) == null || heaterMax == null || presetTarget(preset) > heaterMax"
-              @click="stagePreset(presetTarget(preset))"
+              :disabled="!presetButtonEnabled(preset)"
+              @click="stagePreset(preset)"
             >
-              {{ preset.name }}<span>{{ presetTarget(preset) ?? '—' }} °C</span>
+              {{ preset.name }}<span>{{ presetDisplayBadge(preset) }}</span>
             </button>
             <button type="button" :disabled="heaterMax == null || heaterMax < 140" @click="stagePreset(140)">
               {{ t('Vorheizen') }}<span>140 °C</span>

@@ -362,11 +362,124 @@ const prePrintWarnings = computed(() => {
           message: t('Kein Filament an T{0} erkannt (für diesen Druck benötigt).', [u.id]),
         })
       }
+      const toolSpool = liveTool?.spool ?? props.status?.spoolman?.toolSpools?.[u.id] ?? null
+      if (toolSpool) {
+        if (
+          Number.isFinite(toolSpool.remainingWeight) &&
+          Number.isFinite(u.weight) &&
+          u.weight > 0 &&
+          toolSpool.remainingWeight < u.weight
+        ) {
+          const deficit = Math.max(0.1, u.weight - toolSpool.remainingWeight)
+          warnings.push({
+            id: `tc-weight-${u.id}`,
+            message: t('T{0}: Spule reicht evtl. nicht ({1} g übrig, benötigt {2} g, ca. {3} g fehlen).', [
+              u.id,
+              formatNumber(toolSpool.remainingWeight, 0),
+              formatNumber(u.weight, 1),
+              formatNumber(deficit, 1),
+            ]),
+          })
+        }
+        if (u.type && toolSpool.material) {
+          const a = normalizeMaterialToken(toolSpool.material)
+          const b = normalizeMaterialToken(u.type)
+          if (a && b && a !== b && !a.startsWith(b) && !b.startsWith(a)) {
+            warnings.push({
+              id: `tc-mat-${u.id}`,
+              message: t('T{0}: Material-Abweichung ({1} geladen, Datei für {2} gesliced).', [
+                u.id,
+                toolSpool.material,
+                u.type,
+              ]),
+            })
+          }
+        }
+      }
     }
   }
 
   return warnings
 })
+
+// 1-Click "Preheat from G-Code" plan derived strictly from file metadata & printer limits
+const gcodePreheatPlan = computed(() => {
+  if (isPrintActive.value || !metadata.value || !props.status) return null
+  const caps = props.status.capabilities ?? {}
+  const toolCount = caps.toolCount ?? props.status.toolCount ?? 1
+  const bedRaw = Number.isFinite(metadata.value.firstLayerBedTemp) ? Math.round(metadata.value.firstLayerBedTemp) : null
+  const bed = bedRaw != null && bedRaw > 0 && caps.bedMax != null && bedRaw <= caps.bedMax ? bedRaw : null
+
+  const toolTargets = {}
+  if (showMultiToolUi.value && toolCount > 1) {
+    for (const u of usedToolsList.value) {
+      if (!Number.isInteger(u.id) || u.id < 0 || u.id >= toolCount) continue
+      const tempVal = Number.isFinite(u.temp) && u.temp > 0
+        ? Math.round(u.temp)
+        : Number.isFinite(metadata.value.firstLayerExtrTemp) && metadata.value.firstLayerExtrTemp > 0
+          ? Math.round(metadata.value.firstLayerExtrTemp)
+          : null
+      const max = caps.toolMax?.[u.id]
+      if (tempVal != null && max != null && tempVal <= max) {
+        toolTargets[u.id] = tempVal
+      }
+    }
+  }
+  if (!Object.keys(toolTargets).length && Number.isFinite(metadata.value.firstLayerExtrTemp) && metadata.value.firstLayerExtrTemp > 0) {
+    const extTemp = Math.round(metadata.value.firstLayerExtrTemp)
+    const activeIdx =
+      showMultiToolUi.value && Number.isInteger(props.status.active) && props.status.active >= 0 && props.status.active < toolCount
+        ? props.status.active
+        : 0
+    const max = caps.toolMax?.[activeIdx]
+    if (max != null && extTemp <= max) toolTargets[activeIdx] = extTemp
+  }
+
+  const chamberCap = caps.chamberHeater ?? null
+  const chamberRaw = Number.isFinite(metadata.value.chamberTemp) ? Math.round(metadata.value.chamberTemp) : null
+  const chamber = chamberCap && chamberRaw != null && chamberRaw > 0 && chamberRaw <= chamberCap.maxTemp ? chamberRaw : null
+
+  const toolEntries = Object.entries(toolTargets)
+  if (!toolEntries.length && bed == null && chamber == null) return null
+
+  const summaryParts = []
+  for (const [id, temp] of toolEntries) {
+    summaryParts.push(`${toolCount > 1 ? `T${id}` : t('Düse')} ${temp}°`)
+  }
+  if (bed != null) summaryParts.push(`${t('Bett')} ${bed}°`)
+  if (chamber != null) summaryParts.push(`${t('Kammer')} ${chamber}°`)
+
+  const payload = { action: 'preheat' }
+  if (toolEntries.length === 1 && toolCount === 1) {
+    payload.extruder = Number(toolEntries[0][1])
+  } else if (toolEntries.length >= 1) {
+    payload.tools = toolTargets
+  }
+  if (bed != null) payload.bed = bed
+  if (chamber != null) payload.chamber = chamber
+
+  return {
+    payload,
+    summary: summaryParts.join(' · '),
+  }
+})
+
+const canPreheatFromGcode = computed(
+  () =>
+    Boolean(gcodePreheatPlan.value) &&
+    props.online &&
+    props.canWrite &&
+    props.status?.klipperState === 'ready' &&
+    !props.pending &&
+    !props.status?.control?.job &&
+    !isPrintActive.value &&
+    props.status?.idleState !== 'Printing',
+)
+
+function preheatFromGcode() {
+  if (!canPreheatFromGcode.value || !gcodePreheatPlan.value || !props.send) return
+  props.send(gcodePreheatPlan.value.payload)
+}
 
 // Subfolder & search filtering for G-Code browser
 const folders = computed(() => {
@@ -1564,6 +1677,18 @@ onBeforeUnmount(() => {
             <ListPlus :size="15" />
           </button>
         </div>
+        <button
+          v-if="gcodePreheatPlan && canWrite"
+          type="button"
+          class="subtle-button print-preheat-gcode-btn"
+          :disabled="!canPreheatFromGcode"
+          :title="t('Temperaturen aus G-Code vorheizen: {0}', [gcodePreheatPlan.summary])"
+          @click="preheatFromGcode"
+        >
+          <Flame :size="14" />
+          <span>{{ t('Aus G-Code vorheizen') }}</span>
+          <small>{{ gcodePreheatPlan.summary }}</small>
+        </button>
       </div>
 
       <div v-else-if="isPrintActive && !isViewingActivePrint && status?.printFilename" class="print-start-bar">

@@ -28,6 +28,32 @@ const fail = (message, status = 400) => {
 
 const finite = value => typeof value === 'number' && Number.isFinite(value)
 
+export function findChamberController(raw = {}, config = null) {
+  const cfg = config ?? raw.configfile?.settings ?? raw.configfile?.config ?? {}
+  const keys = new Set([...Object.keys(cfg), ...Object.keys(raw)])
+  // Prefer an explicit heater_generic chamber heater first
+  for (const key of keys) {
+    const m = /^heater_generic\s+([A-Za-z0-9_-]+)$/i.exec(key)
+    if (!m || !/(?:chamber|kammer)/i.test(m[1])) continue
+    const cfgEntry = cfg[key.toLowerCase()] ?? cfg[key]
+    if (cfgEntry == null && raw[key] == null) continue
+    const maxRaw = Number(cfgEntry?.max_temp)
+    const maxTemp = Number.isFinite(maxRaw) ? Math.max(0, Math.floor(maxRaw - 5)) : 80
+    return { kind: 'heater_generic', name: m[1], key: `heater_generic ${m[1]}`, maxTemp }
+  }
+  // Fallback to a controllable temperature_fan chamber exhaust/heater controller
+  for (const key of keys) {
+    const m = /^temperature_fan\s+([A-Za-z0-9_.-]+)$/i.exec(key)
+    if (!m || !/(?:chamber|kammer)/i.test(m[1])) continue
+    const cfgEntry = cfg[key.toLowerCase()] ?? cfg[key]
+    if (cfgEntry == null && raw[key] == null) continue
+    const maxRaw = Number(cfgEntry?.max_temp ?? 80)
+    const maxTemp = Number.isFinite(maxRaw) ? Math.max(0, Math.floor(maxRaw)) : 80
+    return { kind: 'temperature_fan', name: m[1], key: `temperature_fan ${m[1]}`, maxTemp }
+  }
+  return null
+}
+
 export function capabilities(raw) {
   const config = raw.configfile?.settings ?? raw.configfile?.config ?? {}
   const isToolchanger = Boolean(raw.toolchanger || config.toolchanger)
@@ -36,6 +62,7 @@ export function capabilities(raw) {
     Number.isFinite(Number(config[name]?.max_temp)) ? Math.max(0, Number(config[name].max_temp) - 5) : null
   const qgl = !!config['quad_gantry_level']
   const zTilt = !!config['z_tilt']
+  const chamberHeater = findChamberController(raw, config)
   const extrudeLimit = name => {
     const rawMax = Number(config[name]?.max_extrude_only_distance)
     return Number.isFinite(rawMax) && rawMax > 0 ? Math.min(150, Math.floor(rawMax)) : 50
@@ -45,6 +72,7 @@ export function capabilities(raw) {
     isToolchanger,
     toolCount,
     bedMax: limit('heater_bed'),
+    chamberHeater,
     toolMax: Array.from({ length: toolCount }, (_, i) => limit(i ? `extruder${i}` : 'extruder')),
     maxExtrudeOnlyDistance: extrudeLimit('extruder'),
     toolMaxExtrudeOnlyDistance: Array.from({ length: toolCount }, (_, i) =>
@@ -110,7 +138,7 @@ export function commandFor(input, raw) {
         set_led: ['action', 'led', 'red', 'green', 'blue', 'white'],
         macro: ['action', 'name', 'params'],
         save_config: ['action'],
-        preheat: ['action', 'extruder', 'bed', 'tool', 'allTools'],
+        preheat: ['action', 'extruder', 'bed', 'tool', 'allTools', 'tools', 'chamber'],
         led: ['action', 'profile'],
         fan: ['action', 'fan', 'percent'],
         console: ['action', 'script'],
@@ -620,8 +648,13 @@ export function commandFor(input, raw) {
     }
     const limits = capabilities(raw)
     const hasExtruder = input.extruder !== undefined && input.extruder !== null
+    const hasTools = input.tools !== undefined && input.tools !== null
     const hasBed = input.bed !== undefined && input.bed !== null
-    if (!hasExtruder && !hasBed) fail('Mindestens eine Zieltemperatur angeben.')
+    const hasChamber = input.chamber !== undefined && input.chamber !== null
+    if (!hasExtruder && !hasTools && !hasBed && !hasChamber) fail('Mindestens eine Zieltemperatur angeben.')
+    if (hasTools && (hasExtruder || input.allTools === true || input.tool !== undefined)) {
+      fail('Ungültige Kombination aus Einzel- und Multi-Tool-Temperaturen.')
+    }
     const allTools = input.allTools === true
     if (input.allTools !== undefined && typeof input.allTools !== 'boolean') {
       fail('Ungültiger Parameter allTools.')
@@ -631,7 +664,38 @@ export function commandFor(input, raw) {
     }
     const lines = []
     const parts = []
-    if (hasExtruder) {
+    if (hasTools) {
+      const pairs = []
+      if (Array.isArray(input.tools)) {
+        input.tools.forEach((temp, idx) => {
+          if (temp !== null && temp !== undefined) pairs.push([idx, temp])
+        })
+      } else if (typeof input.tools === 'object') {
+        for (const [rawId, temp] of Object.entries(input.tools)) {
+          if (temp === null || temp === undefined) continue
+          if (!/^[0-7]$/.test(rawId)) fail('Ungültiges Werkzeug.')
+          pairs.push([Number(rawId), temp])
+        }
+      } else {
+        fail('Ungültige Werkzeug-Temperaturliste.')
+      }
+      if (!pairs.length && !hasBed && !hasChamber) fail('Mindestens eine Zieltemperatur angeben.')
+      if (pairs.length > 1 && (printState === 'paused' || raw.idle_timeout?.state === 'Printing')) {
+        fail('Gemeinsames Vorheizen aller Werkzeuge ist aktuell gesperrt.', 409)
+      }
+      for (const [toolIdx, temp] of pairs) {
+        if (!Number.isInteger(toolIdx) || toolIdx < 0 || toolIdx >= limits.toolCount) {
+          fail('Ungültiges Werkzeug.')
+        }
+        if (!finite(temp) || !Number.isInteger(temp)) fail('Ungültige Temperaturangabe.')
+        const max = limits.toolMax[toolIdx]
+        if (max == null) fail('Temperaturgrenze ist unbekannt.', 409)
+        if (temp < 0 || temp > max) fail(`Zieltemperatur muss zwischen 0 und ${max} °C liegen.`)
+        const heaterName = toolIdx ? `extruder${toolIdx}` : 'extruder'
+        lines.push(`SET_HEATER_TEMPERATURE HEATER=${heaterName} TARGET=${temp}`)
+        parts.push(`${limits.toolCount > 1 ? `T${toolIdx}` : 'Extruder'} ${temp} °C`)
+      }
+    } else if (hasExtruder) {
       if (!finite(input.extruder) || !Number.isInteger(input.extruder)) fail('Ungültige Temperaturangabe.')
       if (allTools) {
         if (input.extruder < 0 || limits.toolMax.some(max => max == null || input.extruder > max)) {
@@ -661,6 +725,20 @@ export function commandFor(input, raw) {
       if (input.bed < 0 || input.bed > max) fail(`Zieltemperatur muss zwischen 0 und ${max} °C liegen.`)
       lines.push(`SET_HEATER_TEMPERATURE HEATER=heater_bed TARGET=${input.bed}`)
       parts.push(`Bett ${input.bed} °C`)
+    }
+    if (hasChamber) {
+      if (!finite(input.chamber) || !Number.isInteger(input.chamber)) fail('Ungültige Temperaturangabe.')
+      const chamberCtrl = limits.chamberHeater
+      if (!chamberCtrl) fail('Kammerheizung ist auf diesem Drucker nicht konfiguriert.', 409)
+      if (input.chamber < 0 || input.chamber > chamberCtrl.maxTemp) {
+        fail(`Zieltemperatur muss zwischen 0 und ${chamberCtrl.maxTemp} °C liegen.`)
+      }
+      lines.push(
+        chamberCtrl.kind === 'temperature_fan'
+          ? `SET_TEMPERATURE_FAN_TARGET TEMPERATURE_FAN=${chamberCtrl.name} TARGET=${input.chamber}`
+          : `SET_HEATER_TEMPERATURE HEATER=${chamberCtrl.name} TARGET=${input.chamber}`,
+      )
+      parts.push(`Kammer ${input.chamber} °C`)
     }
     script = lines.join('\n')
     label = `Vorheizen · ${parts.join(' · ')}`

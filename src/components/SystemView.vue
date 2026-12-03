@@ -18,9 +18,11 @@ const props = defineProps({
   subtab: { type: String, default: 'overview' },
   time: { type: String, default: '' },
   updateEvent: { type: Object, default: null },
+  canWrite: { type: Boolean, default: true },
+  announcements: { type: Array, default: () => [] },
 })
 
-const emit = defineEmits(['update:subtab', 'open-console', 'refresh'])
+const emit = defineEmits(['update:subtab', 'open-console', 'refresh', 'announcements-changed'])
 
 const configEditor = useConfigEditor()
 const overview = ref(null)
@@ -173,8 +175,11 @@ onBeforeUnmount(() => {
       :loading-overview="loadingOverview"
       :overview-error="overviewError"
       :time="time"
+      :can-write="canWrite"
+      :announcements="announcements"
       @refresh-overview="fetchOverview()"
       @restarted="handleRestarted"
+      @announcements-changed="emit('announcements-changed', $event)"
     />
 
     <ConfigEditor

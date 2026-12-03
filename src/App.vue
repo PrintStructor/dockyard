@@ -44,6 +44,7 @@ import CockpitSelect from './components/CockpitSelect.vue'
 import LivePrintTuning from './components/LivePrintTuning.vue'
 import SettingsDialog from './components/SettingsDialog.vue'
 import SingleToolOverview from './components/SingleToolOverview.vue'
+import SpoolmanPicker from './components/SpoolmanPicker.vue'
 import CommandPalette from './components/CommandPalette.vue'
 import PromptDialog from './components/PromptDialog.vue'
 import { computePrinterTheme, themeStyleVars } from './theme-accent.mjs'
@@ -84,6 +85,19 @@ const printerPopoverOpen = ref(false)
 const switcherRoot = ref(null)
 const popoverDirtyConfirm = ref(null)
 const popoverError = ref('')
+const announcements = ref([])
+const unreadAnnouncementsCount = computed(() => announcements.value.filter(item => item && !item.dismissed).length)
+
+async function loadAnnouncements() {
+  try {
+    const res = await fetch('/api/system/announcements', { signal: AbortSignal.timeout(5000) })
+    if (!res.ok) return
+    const data = await res.json().catch(() => null)
+    announcements.value = Array.isArray(data?.entries) ? data.entries : []
+  } catch {
+    // Optional endpoint
+  }
+}
 
 let lastAppliedTarget = { id: '', url: '', camerasJson: '' }
 
@@ -136,7 +150,9 @@ function applySettingsTransition(payload, { isFromSse = false } = {}) {
     lastMountedTool = undefined
     clearFeedback()
     printerSwitchKey.value++
+    announcements.value = []
     resetForPrinterSwitch()
+    loadAnnouncements()
     consoleStore.clear()
     const editorRes = configEditor.handlePrinterSwitch(nextId, active?.name || nextId)
     if (tab.value === 'system' && systemSubtab.value === 'config' && editorRes.reloadList) {
@@ -333,6 +349,7 @@ onMounted(() => {
       }
       syncCamerasFromActive(res.data.activePrinter)
     }
+    loadAnnouncements()
   })
   clockTimer = setInterval(() => {
     if (status.value?.control?.job) nowTick.value = Date.now()
@@ -794,8 +811,8 @@ async function acknowledgeUncertain() {
             class="brand-logo"
             xmlns="http://www.w3.org/2000/svg"
             viewBox="0 0 93.887299 108.41164"
-            width="34"
-            height="39"
+            width="28"
+            height="32"
             role="img"
             aria-label="DOCKYARD"
           >
@@ -1038,7 +1055,14 @@ async function acknowledgeUncertain() {
       >
         <SlidersHorizontal :size="17" />System
         <span
-          v-if="configEditor.isDirty.value"
+          v-if="unreadAnnouncementsCount > 0"
+          class="nav-count-badge"
+          :title="t('{0} ungelesene Moonraker-Meldungen', [unreadAnnouncementsCount])"
+        >
+          {{ unreadAnnouncementsCount }}
+        </span>
+        <span
+          v-else-if="configEditor.isDirty.value"
           class="nav-dirty-dot"
           :title="t('Ungespeicherte Konfigurationsänderungen')"
         >
@@ -1053,9 +1077,21 @@ async function acknowledgeUncertain() {
       >
         <Terminal :size="17" />{{ t('Konsole') }}
       </button>
-      <a class="mainsail-link" :href="mainsailUrl" target="_blank" rel="noopener">
-        {{ t('Mainsail öffnen') }}<ArrowUpRight :size="16" />
-      </a>
+      <div class="nav-end-tools">
+        <button
+          class="icon-button nav-refresh-btn"
+          type="button"
+          :disabled="updating"
+          :aria-label="t('Status jetzt aktualisieren')"
+          :title="t('Status jetzt aktualisieren')"
+          @click="refresh"
+        >
+          <RefreshCw :size="15" :class="{ spinning: updating }" />
+        </button>
+        <a class="mainsail-link" :href="mainsailUrl" target="_blank" rel="noopener">
+          {{ t('Mainsail öffnen') }}<ArrowUpRight :size="15" />
+        </a>
+      </div>
     </nav>
 
     <main id="main-content" tabindex="-1">
@@ -1392,27 +1428,7 @@ async function acknowledgeUncertain() {
         <span>{{ liveDisplayMessage }}</span>
       </div>
 
-      <div class="page-heading">
-        <div>
-          <h1>{{ t(pageHeading) }}</h1>
-          <p
-            :role="tab === 'controls' ? 'status' : undefined"
-            :class="{ 'command-status-failed': tab === 'controls' && feedback && !feedback.ok && !pending }"
-          >
-            {{ t(pageSubtitle) }}
-          </p>
-        </div>
-        <button
-          class="icon-button refresh-button"
-          type="button"
-          :disabled="updating"
-          :aria-label="t('Status jetzt aktualisieren')"
-          :title="t('Status jetzt aktualisieren')"
-          @click="refresh"
-        >
-          <RefreshCw :size="18" :class="{ spinning: updating }" />
-        </button>
-      </div>
+      <h1 class="sr-only">{{ t(pageHeading) }}</h1>
 
       <section
         v-show="tab === 'tools'"
@@ -1529,12 +1545,47 @@ async function acknowledgeUncertain() {
             </div>
 
             <section v-if="status" class="tc-telemetry-strip" :aria-label="t('Maschinenstatus')">
-              <div class="tc-telemetry-cell">
-                <span class="tc-telemetry-label"><Thermometer :size="12" />{{ t('Druckbett') }}</span>
-                <strong class="tc-telemetry-value">
-                  {{ temperature(status.bed?.temperature) }} °C
-                  <small v-if="status.bed?.target != null && status.bed.target > 0">/ {{ Math.round(status.bed.target) }}°</small>
-                </strong>
+              <div class="tc-telemetry-cell tc-bed-cell">
+                <div class="tc-bed-cell-top">
+                  <span class="tc-telemetry-label"><Thermometer :size="12" />{{ t('Druckbett') }}</span>
+                  <strong class="tc-telemetry-value">
+                    {{ temperature(status.bed?.temperature) }} °C
+                    <small v-if="status.bed?.target != null && status.bed.target > 0">/ {{ Math.round(status.bed.target) }}°</small>
+                  </strong>
+                  <div class="tc-bed-quick-chips" role="group" :aria-label="t('Druckbett-Schnellwahl')">
+                    <button
+                      v-for="temp in [60, 80, 110, 0]"
+                      :key="temp"
+                      type="button"
+                      class="tc-bed-chip"
+                      :class="{ active: online && Math.round(status.bed?.target ?? -1) === temp && temp > 0 }"
+                      :disabled="
+                        !online ||
+                        !canWrite ||
+                        status.klipperState !== 'ready' ||
+                        pending ||
+                        !!status.control?.job ||
+                        (temp > 0 && (status.capabilities?.bedMax == null || temp > status.capabilities.bedMax))
+                      "
+                      :title="temp === 0 ? t('Druckbett ausschalten') : t('Druckbett auf {0} °C heizen', [temp])"
+                      @click="send({ action: 'temperature', heater: 'heater_bed', target: temp })"
+                    >
+                      {{ temp === 0 ? t('Aus') : `${temp}°` }}
+                    </button>
+                  </div>
+                </div>
+                <TemperatureTarget
+                  heater="heater_bed"
+                  :label="t('Druckbett')"
+                  :target="status.bed?.target"
+                  :max="status.capabilities?.bedMax"
+                  :online="online"
+                  :ready="status.klipperState === 'ready'"
+                  :pending="pending || !!status.control?.job"
+                  :send="send"
+                  :steppers="displayMode"
+                  :step-size="5"
+                />
               </div>
               <div v-if="status.chamber != null" class="tc-telemetry-cell">
                 <span class="tc-telemetry-label"><Thermometer :size="12" />{{ t('Kammer') }}</span>
@@ -1661,6 +1712,20 @@ async function acknowledgeUncertain() {
                     {{ t(filament(current)) }}
                   </button>
                   <template v-else>{{ t(filament(current)) }}</template>
+                </dd>
+              </div>
+              <div v-if="status?.spoolman?.available && status?.spoolman?.connected" class="inspector-spoolman-row">
+                <dt>Spoolman</dt>
+                <dd>
+                  <SpoolmanPicker
+                    :spoolman="status.spoolman"
+                    :tool="selected"
+                    :selected-spool="current.spool ?? null"
+                    :online="online"
+                    :can-write="canWrite"
+                    compact
+                    @changed="refresh"
+                  />
                 </dd>
               </div>
             </dl>
@@ -1902,9 +1967,12 @@ async function acknowledgeUncertain() {
         :subtab="systemSubtab"
         :time="time"
         :update-event="lastUpdateEvent"
+        :can-write="canWrite"
+        :announcements="announcements"
         @update:subtab="systemSubtab = $event"
         @open-console="tab = 'console'"
         @refresh="refresh"
+        @announcements-changed="announcements = $event"
       />
 
       <footer class="page-footer">

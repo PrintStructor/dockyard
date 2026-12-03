@@ -690,3 +690,40 @@ export function parseLogTail({
     empty: lines.length === 0,
   }
 }
+
+function safeAnnouncementUrl(raw) {
+  if (typeof raw !== 'string' || !raw.trim()) return null
+  try {
+    const parsed = new URL(raw.trim())
+    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') return parsed.toString()
+  } catch {}
+  return null
+}
+
+const ANNOUNCEMENT_PRIORITY_RANK = { high: 0, normal: 1, low: 2 }
+
+export function normalizeAnnouncements(raw) {
+  const entries = Array.isArray(raw?.entries) ? raw.entries : Array.isArray(raw) ? raw : []
+  return entries
+    .filter(item => item && typeof item === 'object' && typeof item.entry_id === 'string' && item.entry_id.trim())
+    .map(item => ({
+      entryId: item.entry_id.trim(),
+      title: typeof item.title === 'string' ? item.title.trim().slice(0, 200) : 'Meldung',
+      description: typeof item.description === 'string' ? item.description.trim().slice(0, 1200) : '',
+      priority: ['high', 'normal', 'low'].includes(String(item.priority || '').toLowerCase())
+        ? String(item.priority).toLowerCase()
+        : 'normal',
+      category: typeof item.category === 'string' ? item.category.trim().slice(0, 60) : null,
+      source: typeof item.source === 'string' ? item.source.trim().slice(0, 60) : null,
+      date: Number.isFinite(Number(item.date)) ? Number(item.date) : null,
+      url: safeAnnouncementUrl(item.url),
+      dismissed: Boolean(item.dismissed),
+    }))
+    .sort((a, b) => {
+      if (a.dismissed !== b.dismissed) return a.dismissed ? 1 : -1
+      const pa = ANNOUNCEMENT_PRIORITY_RANK[a.priority] ?? 1
+      const pb = ANNOUNCEMENT_PRIORITY_RANK[b.priority] ?? 1
+      if (pa !== pb) return pa - pb
+      return (b.date ?? 0) - (a.date ?? 0)
+    })
+}

@@ -1,8 +1,9 @@
 <script setup>
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import {
   Activity,
   AlertTriangle,
+  Box,
   Check,
   ChevronRight,
   Crosshair,
@@ -17,6 +18,8 @@ import {
 } from '@lucide/vue'
 import { t, locale } from '../i18n.mjs'
 import CockpitSelect from './CockpitSelect.vue'
+
+const BedMesh3D = defineAsyncComponent(() => import('./BedMesh3D.vue'))
 
 const props = defineProps({
   status: { type: Object, default: null },
@@ -36,6 +39,7 @@ const selectedTool = ref('0')
 const shaperAxis = ref('ALL')
 const shakeFilter = ref('all') // 'all' | 'input_shaper' | 'belts' | 'vibrations'
 const hoveredMeshCell = ref(null)
+const meshViewMode = ref('2d') // '2d' | '3d'
 const meshProfileDraft = ref('')
 const pidTool = ref('0')
 const pidExtruderTarget = ref(220)
@@ -945,7 +949,20 @@ onMounted(() => {
             </div>
           </div>
 
-          <div class="mesh-heatmap-wrap">
+          <div class="mesh-view-toggle-bar">
+            <div class="segmented" role="group" :aria-label="t('Mesh-Ansicht')">
+              <button type="button" :aria-pressed="meshViewMode === '2d'" @click="meshViewMode = '2d'">
+                <Grid2x2 :size="13" />2D Heatmap
+              </button>
+              <button type="button" :aria-pressed="meshViewMode === '3d'" @click="meshViewMode = '3d'">
+                <Box :size="13" />{{ t('3D-Ansicht') }}
+              </button>
+            </div>
+          </div>
+
+          <BedMesh3D v-if="meshViewMode === '3d'" :mesh="data.bedMesh" />
+
+          <div v-else class="mesh-heatmap-wrap">
             <svg
               class="mesh-heatmap"
               :viewBox="`0 0 ${meshCells.cols} ${meshCells.rows}`"

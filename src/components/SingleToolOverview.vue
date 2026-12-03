@@ -72,6 +72,7 @@ const presetEditorOpen = ref(false)
 const presetNameDraft = ref('')
 const presetExtruderDraft = ref(210)
 const presetBedDraft = ref(60)
+const presetChamberDraft = ref(0)
 const presetSaving = ref(false)
 const presetError = ref('')
 const extrudeLength = ref(10)
@@ -173,6 +174,7 @@ const homing = computed(
 
 const extruderMax = computed(() => props.status?.capabilities?.toolMax?.[0] ?? null)
 const bedMax = computed(() => props.status?.capabilities?.bedMax ?? null)
+const chamberHeaterCap = computed(() => props.status?.capabilities?.chamberHeater ?? null)
 const minExtrudeTemp = computed(() => props.status?.capabilities?.extrusionMin?.[0] ?? 170)
 const maxExtrudeDistance = computed(() => props.status?.capabilities?.maxExtrudeOnlyDistance ?? 50)
 const extrudeLengths = computed(() => {
@@ -227,32 +229,36 @@ function presetExtruderTemp(preset) {
   return Number.isFinite(temp) ? Math.round(temp) : null
 }
 
-function preheatPairAllowed(e, b) {
+function preheatPairAllowed(e, b, ch = null) {
   if (!enabled.value || isPrinting.value) return false
-  if (e == null && b == null) return false
+  if (e == null && b == null && ch == null) return false
   if (e != null && (extruderMax.value == null || e > extruderMax.value)) return false
   if (b != null && (bedMax.value == null || b > bedMax.value)) return false
+  if (ch != null && (!chamberHeaterCap.value || ch > chamberHeaterCap.value.maxTemp)) return false
   return true
 }
 
 function presetAllowed(preset) {
   const e = presetExtruderTemp(preset)
   const b = Number.isFinite(preset?.bed) ? Math.round(preset.bed) : null
-  return preheatPairAllowed(e, b)
+  const ch = chamberHeaterCap.value && Number.isFinite(preset?.chamber) && preset.chamber > 0 ? Math.round(preset.chamber) : null
+  return preheatPairAllowed(e, b, ch)
 }
 
-function sendPreheat(e, b) {
-  if (!preheatPairAllowed(e, b)) return
+function sendPreheat(e, b, ch = null) {
+  if (!preheatPairAllowed(e, b, ch)) return
   const payload = { action: 'preheat' }
   if (e != null) payload.extruder = e
   if (b != null) payload.bed = b
+  if (ch != null) payload.chamber = ch
   emit('command', payload)
 }
 
 function applyPreheatPreset(preset) {
   const e = presetExtruderTemp(preset)
   const b = Number.isFinite(preset?.bed) ? Math.round(preset.bed) : null
-  sendPreheat(e, b)
+  const ch = chamberHeaterCap.value && Number.isFinite(preset?.chamber) && preset.chamber > 0 ? Math.round(preset.chamber) : null
+  sendPreheat(e, b, ch)
 }
 
 function preheatStandby140() {
@@ -269,6 +275,7 @@ function editPresetItem(preset) {
   presetNameDraft.value = preset.name
   presetExtruderDraft.value = presetExtruderTemp(preset) ?? 0
   presetBedDraft.value = Number.isFinite(preset?.bed) ? Math.round(preset.bed) : 0
+  presetChamberDraft.value = Number.isFinite(preset?.chamber) ? Math.round(preset.chamber) : 0
   presetError.value = ''
 }
 
@@ -280,10 +287,18 @@ async function savePreset() {
   try {
     const extVal = presetExtruderDraft.value !== '' && presetExtruderDraft.value != null ? Math.round(Number(presetExtruderDraft.value)) : null
     const bedVal = presetBedDraft.value !== '' && presetBedDraft.value != null ? Math.round(Number(presetBedDraft.value)) : null
+    const body = { action: 'upsert', name, extruder: extVal, bed: bedVal }
+    if (chamberHeaterCap.value) {
+      body.chamber =
+        presetChamberDraft.value !== '' && presetChamberDraft.value != null
+          ? Math.round(Number(presetChamberDraft.value))
+          : null
+      body.chamberKey = chamberHeaterCap.value.key
+    }
     const res = await fetch('/api/presets', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'X-Cockpit-Request': '1' },
-      body: JSON.stringify({ action: 'upsert', name, extruder: extVal, bed: bedVal }),
+      body: JSON.stringify(body),
       signal: AbortSignal.timeout(8000),
     })
     const data = await res.json().catch(() => ({}))
@@ -845,6 +860,17 @@ onBeforeUnmount(() => {
                 :disabled="presetSaving"
               />
             </label>
+            <label v-if="chamberHeaterCap" class="single-preset-num">
+              <span>{{ t('Kammer') }}</span>
+              <input
+                v-model.number="presetChamberDraft"
+                type="number"
+                min="0"
+                :max="chamberHeaterCap.maxTemp"
+                step="5"
+                :disabled="presetSaving"
+              />
+            </label>
             <button type="submit" class="subtle-button" :disabled="presetSaving || !presetNameDraft.trim()">
               <Check :size="13" />{{ t('Speichern') }}
             </button>
@@ -1131,9 +1157,10 @@ onBeforeUnmount(() => {
       </div>
     </section>
 
-    <!-- Band 3: Unified Motion & Machine Controls + Extruder/Filament, Fans & LEDs -->
+    <!-- Band 3: Balanced 2-Column Stack (Motion + Macros + Camera left | Extruder + Fans + Pins + LEDs right) -->
     <div class="single-control-deck">
-      <article class="control-panel single-motion-card" :aria-label="t('Achsen & Bewegung')">
+      <div class="single-main-stack">
+        <article class="control-panel single-motion-card" :aria-label="t('Achsen & Bewegung')">
         <div class="single-card-head">
           <h2><Move :size="17" />{{ t('Achsen & Bewegung') }}</h2>
           <p class="single-motion-hint" :class="{ warn: confirmMotors || !allHomed }" role="status">
@@ -1311,7 +1338,34 @@ onBeforeUnmount(() => {
             </button>
           </div>
         </div>
-      </article>
+        </article>
+
+        <MacroDeck
+          :macros="publicMacros"
+          :printer-id="printerId"
+          :enabled="macroEnabled"
+          @run="emit('command', $event)"
+        />
+
+        <details v-if="primaryCamera" class="single-cam-peek" :open="!displayMode">
+          <summary>
+            <span><Camera :size="15" />{{ primaryCamera.name || t('Kamera') }}</span>
+            <ChevronDown :size="15" class="single-graph-chevron" />
+          </summary>
+          <div class="single-cam-peek-body">
+            <CameraView
+              :id="primaryCamera.id"
+              :name="primaryCamera.name"
+              :description="primaryCamera.description"
+              :service="primaryCamera.service"
+              :preferred-mode="primaryCamera.preferredMode"
+              :flip-x="primaryCamera.flipX"
+              :flip-y="primaryCamera.flipY"
+              :rotate="primaryCamera.rotate"
+            />
+          </div>
+        </details>
+      </div>
 
       <aside class="single-side-stack" :aria-label="t('Aktionen, Lüfter und LEDs')">
         <!-- Manual Extrude / Retract + Configured Filament Macros -->
@@ -1534,32 +1588,6 @@ onBeforeUnmount(() => {
             @command="emit('command', $event)"
           />
         </section>
-
-        <MacroDeck
-          :macros="publicMacros"
-          :printer-id="printerId"
-          :enabled="macroEnabled"
-          @run="emit('command', $event)"
-        />
-
-        <details v-if="primaryCamera" class="single-cam-peek" :open="!displayMode">
-          <summary>
-            <span><Camera :size="15" />{{ primaryCamera.name || t('Kamera') }}</span>
-            <ChevronDown :size="15" class="single-graph-chevron" />
-          </summary>
-          <div class="single-cam-peek-body">
-            <CameraView
-              :id="primaryCamera.id"
-              :name="primaryCamera.name"
-              :description="primaryCamera.description"
-              :service="primaryCamera.service"
-              :preferred-mode="primaryCamera.preferredMode"
-              :flip-x="primaryCamera.flipX"
-              :flip-y="primaryCamera.flipY"
-              :rotate="primaryCamera.rotate"
-            />
-          </div>
-        </details>
       </aside>
     </div>
 

@@ -39,6 +39,7 @@ import {
   normalizeLogList,
   parseLogTail,
   encodeMoonrakerPath,
+  normalizeAnnouncements,
 } from './machine.mjs'
 import { validateShakeTuneImagePath, normalizeCalibrationData } from './calibration.mjs'
 import { normalizePresets, inferToolCountFromPresets, applyMainsailPresetMutation } from './presets.mjs'
@@ -54,6 +55,7 @@ import {
   spoolToToolMaterial,
   fetchSpoolmanList,
   setActiveSpoolmanSpool,
+  setToolSpoolmanSpool,
 } from './spoolman.mjs'
 
 const objects = [
@@ -1079,8 +1081,15 @@ function normalized(raw) {
   const spoolman = readSpoolman.read()
   data.spoolman = spoolman
   const spoolMaterial = data.toolCount === 1 ? spoolToToolMaterial(spoolman.activeSpool) : null
+  const toolSpools = spoolman?.toolSpools ?? {}
   data.tools.forEach((tool, id) => {
-    tool.material = id === 0 && spoolMaterial ? spoolMaterial : (materials[id] ?? null)
+    const assignedSpool = data.toolCount === 1 ? (spoolman.activeSpool ?? null) : (toolSpools[id] ?? null)
+    tool.spool = assignedSpool
+    if (data.toolCount === 1) {
+      tool.material = id === 0 && spoolMaterial ? spoolMaterial : (materials[id] ?? null)
+    } else {
+      tool.material = materials[id] ?? (assignedSpool ? spoolToToolMaterial(assignedSpool) : null)
+    }
   })
   return data
 }
@@ -1859,7 +1868,7 @@ function printerMiddleware(req, res, next, { unpinned = false } = {}) {
   const modelRoute = path.match(/^\/api\/models\/([a-z0-9][a-z0-9_-]{0,31})\/(toolhead|printer)$/)
   const spoolmanRoute = path.match(/^\/api\/spoolman\/(spools|active)$/)
   const systemRoute = path.match(
-    /^\/api\/system\/(overview|calibration|calibration\/shaketune-image|endstops|config\/list|config\/file|config\/save|config\/create|service\/restart|host\/reboot|host\/shutdown|power|updates|updates\/refresh|updates\/notes|updates\/upgrade|updates\/recover|logs\/list|logs\/tail|logs\/download)$/,
+    /^\/api\/system\/(overview|announcements|calibration|calibration\/shaketune-image|endstops|config\/list|config\/file|config\/save|config\/create|service\/restart|host\/reboot|host\/shutdown|power|updates|updates\/refresh|updates\/notes|updates\/upgrade|updates\/recover|logs\/list|logs\/tail|logs\/download)$/,
   )
   if (
     path !== '/api/status' &&
@@ -1911,6 +1920,8 @@ function printerMiddleware(req, res, next, { unpinned = false } = {}) {
   const isPrintQueueWrite = printSub === 'queue' && req.method === 'POST'
   const isSystemPowerGet = systemSub === 'power' && req.method === 'GET'
   const isSystemPowerWrite = systemSub === 'power' && req.method === 'POST'
+  const isSystemAnnouncementsGet = systemSub === 'announcements' && req.method === 'GET'
+  const isSystemAnnouncementsWrite = systemSub === 'announcements' && req.method === 'POST'
   const isConfigFileGet = systemSub === 'config/file' && req.method === 'GET'
   const isConfigFileDelete = systemSub === 'config/file' && req.method === 'DELETE'
   const write =
@@ -1919,6 +1930,7 @@ function printerMiddleware(req, res, next, { unpinned = false } = {}) {
     !isModelGet &&
     !isPrintQueueGet &&
     !isSystemPowerGet &&
+    !isSystemAnnouncementsGet &&
     !isConfigFileGet &&
     (path === '/api/control' ||
       path === '/api/settings' ||
@@ -1933,6 +1945,7 @@ function printerMiddleware(req, res, next, { unpinned = false } = {}) {
       isPrintMove ||
       isPrintQueueWrite ||
       isSystemPowerWrite ||
+      isSystemAnnouncementsWrite ||
       spoolmanSub === 'active' ||
       camera?.[2] === 'webrtc' ||
       systemSub === 'config/save' ||
@@ -1952,7 +1965,12 @@ function printerMiddleware(req, res, next, { unpinned = false } = {}) {
     if (req.method !== 'DELETE') return json(405, { error: 'Methode nicht erlaubt.' })
   } else if (systemSub === 'config/file') {
     if (!['GET', 'DELETE'].includes(req.method)) return json(405, { error: 'Methode nicht erlaubt.' })
-  } else if (printSub === 'queue' || systemSub === 'power' || path === '/api/presets') {
+  } else if (
+    printSub === 'queue' ||
+    systemSub === 'power' ||
+    systemSub === 'announcements' ||
+    path === '/api/presets'
+  ) {
     if (!['GET', 'POST'].includes(req.method)) return json(405, { error: 'Methode nicht erlaubt.' })
   } else if (!isSettingsGet && req.method !== (write ? 'POST' : 'GET')) {
     return json(405, { error: 'Methode nicht erlaubt.' })
@@ -2125,14 +2143,69 @@ function printerMiddleware(req, res, next, { unpinned = false } = {}) {
           const result = await fetchSpoolmanList(printer, fetchUpstream)
           return json(200, result)
         }
-        // POST /api/spoolman/active
+        // POST /api/spoolman/active (supports optional tool: 0..7 for per-tool toolchanger assignment)
         const payload = await readJson(req, 2048)
+        if (payload?.tool !== undefined && payload?.tool !== null) {
+          const rawSnap = live.currentRaw?.() ?? null
+          const activeToolNum =
+            Number.isInteger(rawSnap?.toolchanger?.tool_number) && rawSnap.toolchanger.tool_number >= 0
+              ? rawSnap.toolchanger.tool_number
+              : 0
+          const syncGlobal = Number(payload.tool) === activeToolNum
+          const result = await setToolSpoolmanSpool(
+            printer,
+            payload.tool,
+            payload.spoolId ?? null,
+            fetchUpstream,
+            { syncGlobal },
+          )
+          readSpoolman.setToolSpool(result)
+          live.notify()
+          return json(200, { ok: true, ...result })
+        }
         const result = await setActiveSpoolmanSpool(printer, payload?.spoolId ?? null, fetchUpstream)
         readSpoolman.setActive(result)
         live.notify()
         return json(200, { ok: true, ...result })
       }
       if (systemRoute) {
+        if (systemSub === 'announcements') {
+          if (req.method === 'GET') {
+            const listRes = await fetchUpstream(`${printer}/server/announcements/list?include_dismissed=false`, {
+              signal: AbortSignal.timeout(5000),
+            }).catch(() => null)
+            if (!listRes || listRes.status === 404 || listRes.status === 501) {
+              return json(200, { available: false, entries: [] })
+            }
+            if (!listRes.ok) {
+              throw new ControlError(`Meldungen konnten nicht geladen werden (HTTP ${listRes.status}).`, 502)
+            }
+            const listJson = await listRes.json().catch(() => null)
+            const entries = normalizeAnnouncements(listJson?.result ?? listJson)
+            return json(200, { available: true, entries })
+          }
+          const payload = await readJson(req, 2048)
+          const entryId = typeof payload?.entryId === 'string' ? payload.entryId.trim() : ''
+          if (!entryId || entryId.length > 200 || /[\r\n\x00-\x1f\x7f]/.test(entryId)) {
+            throw new ControlError('Ungültige Meldungs-ID.', 400)
+          }
+          const body = { entry_id: entryId }
+          if (payload?.wakeTime != null) {
+            const wake = Number(payload.wakeTime)
+            if (!Number.isFinite(wake) || wake < 0) throw new ControlError('Ungültige Erinnerungszeit.', 400)
+            body.wake_time = Math.round(wake)
+          }
+          const dismissRes = await fetchUpstream(`${printer}/server/announcements/dismiss`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(body),
+            signal: AbortSignal.timeout(5000),
+          })
+          if (!dismissRes.ok) {
+            throw new ControlError(`Meldung konnte nicht verworfen werden (HTTP ${dismissRes.status}).`, 502)
+          }
+          return json(200, { ok: true, entryId })
+        }
         if (systemSub === 'overview') {
           const [procRes, sysRes, infoRes, dirRes, objListRes] = await Promise.all([
             fetchUpstream(`${printer}/machine/proc_stats`, { signal: AbortSignal.timeout(5000) }).catch(() => null),

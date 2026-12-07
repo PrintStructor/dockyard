@@ -403,8 +403,8 @@ test('calibration scales matrices and tool index bounds dynamically for 4-tool a
       webhooks: { state: 'ready' },
       print_stats: { state: 'standby' },
       idle_timeout: { state: 'Idle' },
-      toolhead: { homed_axes: 'xyz' },
-      toolchanger: { status: 'ready', tool_names: Array.from({ length: count }, (_, i) => `tool T${i}`) },
+      toolhead: { homed_axes: 'xyz', position: [150, 150, 50, 0] },
+      toolchanger: { status: 'ready', tool_number: 0, detected_tool_number: 0, tool_names: Array.from({ length: count }, (_, i) => `tool T${i}`) },
       configfile: { settings },
     }
     for (let i = 0; i < count; i++) {

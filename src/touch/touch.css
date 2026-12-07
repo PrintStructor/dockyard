@@ -175,6 +175,7 @@ svg {
   flex-shrink: 0;
 }
 
+.touch-printer-pill > strong,
 .touch-printer-pill > span:not(.touch-accent-dot) {
   min-width: 0;
   overflow: hidden;
@@ -838,7 +839,17 @@ svg {
   flex-direction: column;
   gap: 2px;
   min-height: 52px;
+  min-width: 0;
   padding: 6px;
+  overflow: hidden;
+}
+
+.touch-1t-preheat-row .touch-btn strong,
+.touch-1t-preheat-row .touch-btn small {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .touch-1t-preheat-row .touch-btn small {
@@ -1324,13 +1335,17 @@ svg {
 .touch-hud-extra-row {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(84px, 1fr));
-  gap: 6px;
+  gap: 4px;
 }
 
 .touch-hud-extra-row .touch-btn {
   min-height: 42px;
-  padding: 0 6px;
-  font-size: 11.5px;
+  min-width: 0;
+  padding: 0 5px;
+  gap: 4px;
+  font-size: 11px;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 /* ================================================================
@@ -1459,8 +1474,18 @@ svg {
 .touch-heat-bar > .touch-btn {
   flex: 1;
   min-height: 54px;
+  min-width: 0;
   flex-direction: column;
   gap: 2px;
+  overflow: hidden;
+}
+
+.touch-heat-bar > .touch-btn strong,
+.touch-heat-bar > .touch-btn small {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .touch-heat-bar > .touch-btn small {
@@ -2081,9 +2106,10 @@ svg {
 }
 
 .touch-cal-result-head .touch-btn-icon {
-  width: 32px;
-  height: 32px;
-  min-height: 32px;
+  width: 40px;
+  min-width: 40px;
+  height: 40px;
+  min-height: 40px;
 }
 
 .touch-endstops-strip {
@@ -2106,9 +2132,12 @@ svg {
   align-items: flex-start;
   justify-content: center;
   min-height: 62px;
+  min-width: 0;
   padding: 10px 12px;
   gap: 4px;
   text-align: left;
+  white-space: normal;
+  overflow: hidden;
 }
 
 .touch-preset-sheet-top {
@@ -2116,12 +2145,23 @@ svg {
   align-items: center;
   gap: 6px;
   width: 100%;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.touch-preset-sheet-top strong {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .touch-preset-sheet-item small {
+  max-width: 100%;
   font-size: 11.5px;
   color: var(--muted);
   font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
 }
 
 /* ================================================================
@@ -2151,6 +2191,7 @@ svg {
   border: 1px solid var(--line-strong);
   border-radius: var(--radius);
   background: var(--surface);
+  overflow-y: auto;
 }
 
 .touch-sheet-head {
@@ -2167,15 +2208,18 @@ svg {
 }
 
 .touch-sheet-head h2 {
-  display: flex;
-  align-items: center;
-  gap: 8px;
+  display: block;
   font-size: 17px;
   font-weight: 600;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.touch-sheet-head h2 svg {
+  vertical-align: -3px;
+  margin-right: 7px;
 }
 
 .touch-sheet-head p {
@@ -2196,6 +2240,16 @@ svg {
 
 .touch-sheet-wide {
   grid-column: 1 / -1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.touch-truncate {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 /* NUMPAD */
@@ -2253,8 +2307,8 @@ svg {
   left: 8px;
   top: 50%;
   transform: translateY(-50%);
-  width: 34px;
-  height: 34px;
+  width: 40px;
+  height: 40px;
   border-radius: 7px;
   border: 1px solid var(--line);
   background: var(--surface);
@@ -2398,6 +2452,9 @@ svg {
 }
 
 .touch-sheet-note {
+  display: flex;
+  align-items: center;
+  gap: 6px;
   font-size: 12px;
   color: var(--amber);
   padding: 6px 10px;

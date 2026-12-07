@@ -123,17 +123,20 @@ const MAINTENANCE_LABELS = [
   ['purge', 'Purge'],
 ]
 
-export function maintenanceRestriction(status, tool, online = true, pending = false) {
-  const blocked = MAINTENANCE_LABELS.map(([id, label]) => ({
-    id,
-    label,
-    reason: toolActionReason(status, id, tool, online, pending),
-  })).filter(item => item.reason)
+export function maintenanceRestriction(status, tool, online = true, pending = false, { includePurge = true } = {}) {
+  const labels = includePurge ? MAINTENANCE_LABELS : MAINTENANCE_LABELS.filter(([id]) => id !== 'purge')
+  const blocked = labels
+    .map(([id, label]) => ({
+      id,
+      label,
+      reason: toolActionReason(status, id, tool, online, pending),
+    }))
+    .filter(item => item.reason)
 
   if (!blocked.length) return null
 
   const firstReason = blocked[0].reason
-  if (blocked.length === MAINTENANCE_LABELS.length && blocked.every(item => item.reason === firstReason)) {
+  if (blocked.length === labels.length && blocked.every(item => item.reason === firstReason)) {
     return {
       actions: [],
       reason:

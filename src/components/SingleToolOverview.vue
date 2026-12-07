@@ -392,7 +392,12 @@ const axisLive = axis => {
 }
 const axisMin = axis => {
   const v = props.status?.axisMinimum?.[axisIndex(axis)]
-  return Number.isFinite(v) ? v : null
+  if (!Number.isFinite(v)) return null
+  if (axis === 'z') {
+    const posZOff = Number.isFinite(props.status?.zOffset) && props.status.zOffset > 0 ? props.status.zOffset : 0
+    return Math.max(0, v, posZOff)
+  }
+  return v
 }
 const axisMax = axis => {
   const v = props.status?.axisMaximum?.[axisIndex(axis)]
@@ -739,7 +744,7 @@ onBeforeUnmount(() => {
               class="subtle-button single-preset-chip"
               :disabled="!presetAllowed(preset)"
               :title="
-                chamberHeaterCap && preset.chamber != null
+                chamberHeaterCap && preset.chamber > 0
                   ? t('{0}: Extruder {1} °C · Bett {2} °C · Kammer {3} °C', [
                       preset.name,
                       presetExtruderTemp(preset) ?? '—',
@@ -757,7 +762,7 @@ onBeforeUnmount(() => {
               <strong>{{ preset.name }}</strong>
               <small>
                 {{ presetExtruderTemp(preset) ?? '—' }}/{{ preset.bed ?? '—' }}°<template
-                  v-if="chamberHeaterCap && preset.chamber != null"
+                  v-if="chamberHeaterCap && preset.chamber > 0"
                 >
                   · {{ preset.chamber }}°
                 </template>
@@ -825,7 +830,7 @@ onBeforeUnmount(() => {
             <div v-for="preset in presets" :key="preset.name" class="single-preset-pill-item">
               <button type="button" class="subtle-button" @click="editPresetItem(preset)">
                 {{ preset.name }} · {{ presetExtruderTemp(preset) ?? '—' }}/{{ preset.bed ?? '—' }}°<template
-                  v-if="chamberHeaterCap && preset.chamber != null"
+                  v-if="chamberHeaterCap && preset.chamber > 0"
                 >
                   · K{{ preset.chamber }}°
                 </template>

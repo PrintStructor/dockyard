@@ -767,11 +767,22 @@ export function createPrinterRuntime({
   let sideActionTail = Promise.resolve()
   let sideActionDepth = 0
   let dbWriteTail = Promise.resolve()
+  let dbWriteDepth = 0
   let lastAppliedZOffset = null
   const releaseNotesCache = new Map()
 
   function runSerializedDbWrite(fn) {
-    const run = () => fn()
+    if (dbWriteDepth >= 16) {
+      return Promise.reject(new ControlError('Zu viele parallele Datenbank-Schreibvorgänge.', 429))
+    }
+    dbWriteDepth += 1
+    const run = async () => {
+      try {
+        return await fn()
+      } finally {
+        dbWriteDepth = Math.max(0, dbWriteDepth - 1)
+      }
+    }
     const chained = dbWriteTail.then(run, run)
     dbWriteTail = chained.catch(() => {})
     return chained
@@ -1160,7 +1171,7 @@ async function readRawBody(
   return Buffer.concat(chunks)
 }
 
-async function spoolBodyToTempFile(req, max, tooLargeMessage) {
+async function spoolBodyToTempFile(req, max, tooLargeMessage, idleTimeoutMs = 120_000) {
   const declared = Number(req.headers['content-length'])
   if (Number.isFinite(declared) && declared > max) {
     req.resume()
@@ -1170,45 +1181,74 @@ async function spoolBodyToTempFile(req, max, tooLargeMessage) {
   const ws = createWriteStream(tmpPath, { flags: 'wx', mode: 0o600 })
   let total = 0
   let closed = false
+  let writeError = null
+  let pendingReject = null
+  ws.on('error', err => {
+    writeError = err
+    if (pendingReject) {
+      const reject = pendingReject
+      pendingReject = null
+      reject(err)
+    }
+  })
+  let idleTimer = null
+  const bumpIdle = () => {
+    clearTimeout(idleTimer)
+    idleTimer = setTimeout(() => {
+      req.destroy(new ControlError('Upload-Zeitüberschreitung (keine Daten empfangen).', 408))
+    }, idleTimeoutMs)
+  }
   const cleanup = async () => {
+    clearTimeout(idleTimer)
+    idleTimer = null
     if (!closed) {
       closed = true
       ws.destroy()
     }
     await unlink(tmpPath).catch(() => {})
   }
+  bumpIdle()
   try {
     for await (const chunk of req) {
+      bumpIdle()
+      if (writeError) throw writeError
       const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
       total += buf.length
       if (total > max) {
         throw new ControlError(tooLargeMessage, 413)
       }
       if (!ws.write(buf)) {
+        if (writeError) throw writeError
         await new Promise((resolve, reject) => {
-          const onDrain = () => {
-            ws.off('error', onError)
-            resolve()
-          }
-          const onError = err => {
-            ws.off('drain', onDrain)
-            reject(err)
-          }
-          ws.once('drain', onDrain)
-          ws.once('error', onError)
+          if (writeError) return reject(writeError)
+          pendingReject = reject
+          ws.once('drain', () => {
+            pendingReject = null
+            if (writeError) reject(writeError)
+            else resolve()
+          })
         })
       }
     }
+    clearTimeout(idleTimer)
+    idleTimer = null
+    if (writeError) throw writeError
     await new Promise((resolve, reject) => {
-      ws.once('finish', resolve)
-      ws.once('error', reject)
+      if (writeError) return reject(writeError)
+      pendingReject = reject
+      ws.once('finish', () => {
+        pendingReject = null
+        if (writeError) reject(writeError)
+        else resolve()
+      })
       ws.end()
     })
     closed = true
     return { tmpPath, size: total }
   } catch (err) {
     await cleanup()
-    throw err
+    if (err instanceof ControlError) throw err
+    throw new ControlError('Upload konnte nicht zwischengespeichert werden (Speicherplatz prüfen).', 507)
   }
 }
 
@@ -1548,23 +1588,28 @@ async function control(input, options = {}) {
 
   let command
   let preflightZOffset = null
+  let preflightZTarget = null
   try {
     const raw = await query(true)
     if (input.action === 'save_z_offset') {
       const currentZ = Number(raw.gcode_move?.homing_origin?.[2])
       preflightZOffset = Number.isFinite(currentZ) ? currentZ : null
+      preflightZTarget = capabilities(raw).zOffsetSaveTarget ?? null
       if (raw.configfile?.save_config_pending === false) {
         lastAppliedZOffset = null
-      } else if (
-        raw.configfile?.save_config_pending === true &&
-        lastAppliedZOffset !== null &&
-        preflightZOffset !== null &&
-        Math.abs(preflightZOffset - lastAppliedZOffset.value) < 1e-5
-      ) {
-        throw new ControlError(
-          'Dieser Z-Offset wurde bereits für SAVE_CONFIG übernommen. Zuerst speichern oder Z-Offset neu anpassen.',
-          409,
-        )
+      } else if (raw.configfile?.save_config_pending === true && lastAppliedZOffset !== null) {
+        if (lastAppliedZOffset.target === 'beacon' || preflightZTarget === 'beacon') {
+          throw new ControlError(
+            'Beacon Z-Offset wurde bereits für SAVE_CONFIG übernommen — vor einer erneuten Übernahme zuerst SAVE_CONFIG ausführen.',
+            409,
+          )
+        }
+        if (preflightZOffset !== null && Math.abs(preflightZOffset - lastAppliedZOffset.value) < 1e-5) {
+          throw new ControlError(
+            'Dieser Z-Offset wurde bereits für SAVE_CONFIG übernommen. Zuerst speichern oder Z-Offset neu anpassen.',
+            409,
+          )
+        }
       }
     }
     command = commandFor(input, raw)
@@ -1637,8 +1682,10 @@ async function control(input, options = {}) {
       if (currentJob === job) currentJob = null
       if (activeJobAbort === abortController) activeJobAbort = null
       if (input.action === 'save_z_offset' && preflightZOffset !== null) {
-        lastAppliedZOffset = { value: preflightZOffset, at: Date.now() }
-      } else if (input.action === 'save_config' || input.action === 'tune_z_offset' || command.restartsKlipper) {
+        lastAppliedZOffset = { value: preflightZOffset, target: preflightZTarget, at: Date.now() }
+      } else if (input.action === 'save_config' || command.restartsKlipper) {
+        lastAppliedZOffset = null
+      } else if (input.action === 'tune_z_offset' && lastAppliedZOffset?.target !== 'beacon') {
         lastAppliedZOffset = null
       }
       const message = successMessageFor(input.action, command.label)
@@ -1846,8 +1893,13 @@ async function assertReadyToStartPrint({ skipJobCheck = false } = {}) {
     throw new ControlError('Klipper ist nicht bereit.', 409)
   }
   const printState = raw.print_stats?.state
-  if (['printing', 'paused'].includes(printState)) {
-    throw new ControlError('Ein Druck läuft bereits oder ist pausiert.', 409)
+  if (!['standby', 'complete', 'cancelled', 'error'].includes(printState)) {
+    throw new ControlError(
+      ['printing', 'paused'].includes(printState)
+        ? 'Ein Druck läuft bereits oder ist pausiert.'
+        : 'Druckstatus ist unbekannt.',
+      409,
+    )
   }
   if (raw.idle_timeout?.state === 'Printing') {
     throw new ControlError('Der Drucker führt bereits eine Bewegung oder einen Befehl aus.', 409)
@@ -1868,11 +1920,23 @@ async function assertReadyToStartPrint({ skipJobCheck = false } = {}) {
     if (detectedCount > 1) {
       throw new ControlError('Mehrere Werkzeuge melden eine Verbindung. Erkennung prüfen.', 409)
     }
+    const hasDetectedTool = Number.isInteger(tc.detected_tool_number) && tc.detected_tool_number >= 0
+    if (
+      tc.has_detection &&
+      tc.status === 'uninitialized' &&
+      !(Number.isInteger(tc.tool_number) && tc.tool_number >= 0) &&
+      !hasDetectedTool
+    ) {
+      throw new ControlError('Kein Werkzeug erkannt. Vor Druckstart prüfen.', 409)
+    }
+    const detectedPinMatches =
+      hasDetectedTool &&
+      (raw[`tool T${tc.detected_tool_number}`]?.detect_state === undefined ||
+        raw[`tool T${tc.detected_tool_number}`]?.detect_state === 1)
     const coldBootUninitialized =
       tc.status === 'uninitialized' &&
-      (tc.tool_number === -1 || tc.tool_number === null) &&
-      Number.isInteger(tc.detected_tool_number) &&
-      tc.detected_tool_number >= 0
+      !(Number.isInteger(tc.tool_number) && tc.tool_number >= 0) &&
+      detectedPinMatches
     if (tc.has_detection && tc.tool_number !== tc.detected_tool_number && !coldBootUninitialized) {
       throw new ControlError('Werkzeugerkennung stimmt nicht mit dem aktiven Werkzeug überein.', 409)
     }
@@ -1895,11 +1959,14 @@ async function withPrintStartLock(label, fn) {
     stepTotal: 0,
     uncertain: false,
   }
+  const abortController = new AbortController()
   currentJob = lockJob
+  activeJobAbort = abortController
   try {
     await assertReadyToStartPrint({ skipJobCheck: true })
-    return await fn()
+    return await fn(abortController.signal)
   } finally {
+    if (activeJobAbort === abortController) activeJobAbort = null
     if (currentJob === lockJob) currentJob = null
   }
 }
@@ -2285,8 +2352,13 @@ function printerMiddleware(req, res, next, { unpinned = false } = {}) {
         }
         // POST /api/spoolman/active (supports optional tool: 0..7 for per-tool toolchanger assignment)
         const payload = await readJson(req, 2048)
+        const writeEpoch = runtimeEpoch
         if (payload?.tool !== undefined && payload?.tool !== null) {
           const result = await runSerializedDbWrite(async () => {
+            if (writeEpoch !== runtimeEpoch) {
+              throw new ControlError('Der aktive Drucker wurde geändert. Speichern abgebrochen.', 409)
+            }
+            const targetUrl = activeUrl()
             const rawSnap = live.currentRaw?.() ?? null
             const activeToolNum =
               Number.isInteger(rawSnap?.toolchanger?.tool_number) && rawSnap.toolchanger.tool_number >= 0
@@ -2294,20 +2366,29 @@ function printerMiddleware(req, res, next, { unpinned = false } = {}) {
                 : null
             const syncGlobal = activeToolNum !== null && Number(payload.tool) === activeToolNum
             return setToolSpoolmanSpool(
-              printer,
+              targetUrl,
               payload.tool,
               payload.spoolId ?? null,
               fetchUpstream,
               { syncGlobal },
             )
           })
-          readSpoolman.setToolSpool(result)
-          live.notify()
+          if (writeEpoch === runtimeEpoch) {
+            readSpoolman.setToolSpool(result)
+            live.notify()
+          }
           return json(200, { ok: true, ...result })
         }
-        const result = await setActiveSpoolmanSpool(printer, payload?.spoolId ?? null, fetchUpstream)
-        readSpoolman.setActive(result)
-        live.notify()
+        const result = await runSerializedDbWrite(async () => {
+          if (writeEpoch !== runtimeEpoch) {
+            throw new ControlError('Der aktive Drucker wurde geändert. Speichern abgebrochen.', 409)
+          }
+          return setActiveSpoolmanSpool(activeUrl(), payload?.spoolId ?? null, fetchUpstream)
+        })
+        if (writeEpoch === runtimeEpoch) {
+          readSpoolman.setActive(result)
+          live.notify()
+        }
         return json(200, { ok: true, ...result })
       }
       if (systemRoute) {
@@ -3230,17 +3311,19 @@ function printerMiddleware(req, res, next, { unpinned = false } = {}) {
             if (cleanDir) form.append('path', cleanDir)
             const wantPrint = req.headers['x-gcode-print'] === '1' || parsedUrl.searchParams.get('print') === '1'
 
-            const doUpload = async () => {
+            const doUpload = async abortSignal => {
               if (wantPrint) form.append('print', 'true')
+              const timeoutSignal = AbortSignal.timeout(90_000)
+              const combinedSignal = abortSignal ? AbortSignal.any([timeoutSignal, abortSignal]) : timeoutSignal
               return fetchUpstream(`${printer}/server/files/upload`, {
                 method: 'POST',
                 body: form,
-                signal: AbortSignal.timeout(90_000),
+                signal: combinedSignal,
               })
             }
             const upRes = wantPrint
-              ? await withPrintStartLock(`Upload & Druckstart · ${baseName}`, doUpload)
-              : await doUpload()
+              ? await withPrintStartLock(`Upload & Druckstart · ${baseName}`, signal => doUpload(signal))
+              : await doUpload(null)
 
             const upData = await upRes.json().catch(() => ({}))
             if (!upRes.ok) {
@@ -3341,10 +3424,10 @@ function printerMiddleware(req, res, next, { unpinned = false } = {}) {
               signal: AbortSignal.timeout(7000),
             })
           } else if (action === 'start') {
-            qRes = await withPrintStartLock('Warteschlange starten', () =>
+            qRes = await withPrintStartLock('Warteschlange starten', abortSignal =>
               fetchUpstream(`${printer}/server/job_queue/start`, {
                 method: 'POST',
-                signal: AbortSignal.timeout(7000),
+                signal: AbortSignal.any([AbortSignal.timeout(7000), abortSignal]),
               }),
             )
           } else if (action === 'pause') {
@@ -3404,9 +3487,10 @@ function printerMiddleware(req, res, next, { unpinned = false } = {}) {
         if (sub === 'model') {
           const filename = validateGcodeFilename(parsedUrl.searchParams.get('filename'))
           if (!filename) throw new ControlError('Ungültiger Dateiname.', 400)
-          const tag = parsedUrl.searchParams.get('v') || ''
+          const rawTag = parsedUrl.searchParams.get('v') || ''
+          const tag = /^[A-Za-z0-9._:-]{0,64}$/.test(rawTag) ? rawTag : ''
           const cacheKey = `${filename}:${tag}`
-          const binary = await fetchGcodeMeshBinary({ printer, filename, cacheKey })
+          const binary = await fetchGcodeMeshBinary({ printer, filename, cacheKey, fetchImpl: fetchUpstream })
           if (res.destroyed) return
           res.statusCode = 200
           res.setHeader('Content-Type', 'application/octet-stream')
@@ -3431,8 +3515,13 @@ function printerMiddleware(req, res, next, { unpinned = false } = {}) {
       if (path === '/api/presets') {
         if (req.method === 'POST') {
           const payload = await readJson(req, 8192)
+          const writeEpoch = runtimeEpoch
           const presets = await runSerializedDbWrite(async () => {
-            const currentRes = await fetchUpstream(`${printer}/server/database/item?namespace=mainsail&key=presets`, {
+            if (writeEpoch !== runtimeEpoch) {
+              throw new ControlError('Der aktive Drucker wurde geändert. Speichern abgebrochen.', 409)
+            }
+            const targetUrl = activeUrl()
+            const currentRes = await fetchUpstream(`${targetUrl}/server/database/item?namespace=mainsail&key=presets`, {
               signal: AbortSignal.timeout(5000),
             }).catch(() => null)
             let currentDb = {}
@@ -3451,7 +3540,13 @@ function printerMiddleware(req, res, next, { unpinned = false } = {}) {
               )
             } else {
               const parsed = await currentRes.json().catch(() => null)
-              const val = parsed?.result?.value
+              if (!parsed || typeof parsed !== 'object' || !Object.hasOwn(parsed, 'result')) {
+                throw new ControlError(
+                  'Ungültige Antwort der Moonraker-Datenbank — Presets wurden nicht überschrieben.',
+                  502,
+                )
+              }
+              const val = parsed.result?.value
               if (val != null && typeof val === 'object' && !Array.isArray(val)) {
                 currentDb = val
               }
@@ -3467,7 +3562,7 @@ function printerMiddleware(req, res, next, { unpinned = false } = {}) {
             } catch (err) {
               throw new ControlError(err.message || 'Ungültiges Preset.', 400)
             }
-            const saveRes = await fetchUpstream(`${printer}/server/database/item`, {
+            const saveRes = await fetchUpstream(`${targetUrl}/server/database/item`, {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify({ namespace: 'mainsail', key: 'presets', value: nextDb }),

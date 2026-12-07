@@ -84,14 +84,40 @@ function armConfirm(key) {
 
 onBeforeUnmount(() => resetConfirm())
 
+const isToolchanger = computed(() => Boolean(props.status?.isToolchanger))
 const busy = computed(() => props.pending || Boolean(props.status?.control?.job))
 const enabled = computed(() => props.online && props.status?.klipperState === 'ready' && !busy.value)
 const moving = computed(
   () => ['printing', 'paused'].includes(props.status?.printState) || props.status?.idleState === 'Printing' || props.status?.loadWatchActive,
 )
-const motion = computed(() => enabled.value && !moving.value && !props.status?.detectionMismatch && props.status?.toolchangerState !== 'error')
+const hasToolForMotion = computed(
+  () => !isToolchanger.value || (props.status?.active != null && props.status?.toolchangerState === 'ready'),
+)
+const hasToolForHoming = computed(
+  () =>
+    !isToolchanger.value ||
+    props.status?.active != null ||
+    (props.status?.homingCanInitialize && props.status?.detected != null),
+)
+const canMotorsOff = computed(
+  () =>
+    enabled.value &&
+    !moving.value &&
+    !props.status?.detectionConflict &&
+    !props.status?.detectionMismatch &&
+    props.status?.toolchangerState !== 'error' &&
+    props.status?.toolchangerState !== 'changing',
+)
+const motion = computed(() => canMotorsOff.value && hasToolForMotion.value)
 const homing = computed(
-  () => enabled.value && !moving.value && (!props.status?.detectionMismatch || props.status?.homingCanInitialize) && props.status?.toolchangerState !== 'error',
+  () =>
+    enabled.value &&
+    !moving.value &&
+    !props.status?.detectionConflict &&
+    (!props.status?.detectionMismatch || props.status?.homingCanInitialize) &&
+    props.status?.toolchangerState !== 'error' &&
+    props.status?.toolchangerState !== 'changing' &&
+    hasToolForHoming.value,
 )
 
 const homed = axis => props.status?.homedAxes?.includes(axis) === true
@@ -123,7 +149,7 @@ function home(axis) {
 }
 
 function handleMotorsOff() {
-  if (!motion.value) return
+  if (!canMotorsOff.value) return
   if ((levelingApplied.value || props.status?.capabilities?.qgl) && confirmKey.value !== 'motors') {
     armConfirm('motors')
     return
@@ -153,7 +179,8 @@ function editAxis(axis, idx) {
   const min = props.status?.axisMinimum?.[idx]
   const max = props.status?.axisMaximum?.[idx]
   if (!Number.isFinite(min) || !Number.isFinite(max)) return
-  const safeMin = Math.ceil(min)
+  const posZOff = axis === 'z' && Number.isFinite(props.status?.zOffset) && props.status.zOffset > 0 ? props.status.zOffset : 0
+  const safeMin = axis === 'z' ? Math.max(0, Math.ceil(min), Math.ceil(posZOff * 100) / 100) : Math.ceil(min)
   const safeMax = Math.floor(max)
   const mid = Math.round((safeMin + safeMax) / 2)
   // Never offer 1-tap Z=0 / Y=0 presets that could crash into PEI bed or front toolchanger docks.
@@ -181,7 +208,6 @@ function editAxis(axis, idx) {
 }
 
 // Extruder sub-mode
-const isToolchanger = computed(() => Boolean(props.status?.isToolchanger))
 const mountedToolId = computed(() => {
   if (!isToolchanger.value) return 0
   const id = props.status?.active
@@ -216,7 +242,7 @@ const extrudeBlockReason = computed(() => {
   if (props.status?.printState === 'printing') return 'Während des Drucks gesperrt.'
   if (props.status?.idleState === 'Printing') return 'Drucker ist beschäftigt.'
   if (isToolchanger.value) {
-    if (props.status?.detectionConflict || props.status?.detectionMismatch || props.status?.toolchangerState === 'error') {
+    if (props.status?.detectionConflict || props.status?.detectionMismatch || props.status?.toolchangerState !== 'ready') {
       return 'Toolchanger prüfen.'
     }
     if (mountedToolId.value == null) return 'Kein Werkzeug aufgenommen.'
@@ -235,6 +261,7 @@ function openExtrudeTempNumpad() {
     initialValue: mountedTool.value?.target || 210,
     min: 0,
     max,
+    confirmPresets: ['printing', 'paused'].includes(props.status?.printState),
     presets: [
       { label: t('Aus'), value: 0 },
       { label: '210°', value: 210 },
@@ -270,6 +297,7 @@ const configuredMacros = computed(() => {
 })
 
 function macroReason(id) {
+  if (isToolchanger.value && mountedToolId.value == null) return 'Kein Werkzeug aufgenommen.'
   return toolActionReason(props.status, id, mountedToolId.value ?? 0, props.online, props.pending)
 }
 </script>
@@ -449,7 +477,7 @@ function macroReason(id) {
             type="button"
             class="touch-btn"
             :class="confirmKey === 'motors' ? 'touch-btn-danger' : 'touch-btn-surface'"
-            :disabled="!motion"
+            :disabled="!canMotorsOff"
             @click="handleMotorsOff"
           >
             <Power :size="16" />{{ confirmKey === 'motors' ? t('Wirklich?') : t('Motoren aus') }}
@@ -511,6 +539,8 @@ function macroReason(id) {
           </div>
         </div>
       </div>
+
+      <p v-if="extrudeBlockReason" class="touch-sheet-note">{{ t(extrudeBlockReason) }}</p>
 
       <div class="touch-extrude-btns">
         <button

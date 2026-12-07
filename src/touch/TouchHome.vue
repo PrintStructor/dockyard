@@ -25,6 +25,7 @@ import {
   Eye,
   MessageSquare,
   Disc,
+  Loader2,
 } from '@lucide/vue'
 import { t, locale } from '../i18n.mjs'
 import { heatState } from '../../server/status.mjs'
@@ -164,10 +165,46 @@ const excludeReason = computed(() => printControlReason(props.status, 'exclude_o
 const pauseNextReason = computed(() => printControlReason(props.status, 'pause_next_layer', props.online, props.pending))
 const pauseAtReason = computed(() => printControlReason(props.status, 'pause_at_layer', props.online, props.pending))
 
-const zAlreadySaved = computed(
-  () => lastSavedZ.value != null && props.status?.zOffset != null && Math.abs(lastSavedZ.value - props.status.zOffset) < 1e-5,
-)
+const isBeaconZTarget = computed(() => props.status?.capabilities?.zOffsetSaveTarget === 'beacon')
+const zAlreadySaved = computed(() => {
+  if (isBeaconZTarget.value) {
+    return lastSavedZ.value != null && props.status?.saveConfigPending === true
+  }
+  return lastSavedZ.value != null && props.status?.zOffset != null && Math.abs(lastSavedZ.value - props.status.zOffset) < 1e-5
+})
 const canSaveZ = computed(() => !saveZReason.value && !zAlreadySaved.value && Boolean(props.status?.capabilities?.zOffsetSaveTarget))
+
+watch(
+  () => props.status?.saveConfigPending,
+  pending => {
+    if (pending === false) {
+      lastSavedZ.value = null
+      resetSaveZConfirm()
+    }
+  },
+)
+
+watch(
+  () => props.status?.zOffset,
+  (next, prev) => {
+    if (isBeaconZTarget.value) return
+    if (lastSavedZ.value != null && next != null && prev != null && Math.abs(next - lastSavedZ.value) >= 1e-5) {
+      lastSavedZ.value = null
+    }
+  },
+)
+
+watch(
+  () => props.printerId,
+  () => {
+    lastSavedZ.value = null
+    resetSaveZConfirm()
+    resetCancelConfirm()
+    resetExcludeConfirm()
+    resetStandbyCooldownConfirm()
+  },
+)
+
 const formattedZOffset = computed(() => {
   const z = props.status?.zOffset
   if (z == null) return '—'
@@ -177,7 +214,7 @@ const formattedZOffset = computed(() => {
 
 async function stepZ(delta) {
   if (zReason.value) return
-  lastSavedZ.value = null
+  if (!isBeaconZTarget.value) lastSavedZ.value = null
   resetSaveZConfirm()
   await props.send({ action: 'tune_z_offset', delta })
 }
@@ -342,7 +379,7 @@ const sheetBlockSummary = computed(() => {
   const primaryAction = tool.detected ? 'park' : props.status?.detected != null ? 'select' : 'pickup'
   return (
     toolReason(primaryAction, tool.id) ||
-    maintenanceRestriction(props.status, tool.id, props.online, props.pending)?.reason ||
+    maintenanceRestriction(props.status, tool.id, props.online, props.pending, { includePurge: hasPurgeAction.value })?.reason ||
     ''
   )
 })
@@ -370,6 +407,7 @@ const spoolModalOpen = ref(false)
 const spoolTargetTool = ref(null)
 const spoolList = ref([])
 const loadingSpools = ref(false)
+const spoolError = ref('')
 let spoolAbort = null
 
 const activePickerSpool = computed(() => {
@@ -391,12 +429,16 @@ async function openSpoolPicker(toolId = null) {
   spoolAbort?.abort()
   spoolAbort = new AbortController()
   loadingSpools.value = true
+  spoolError.value = ''
   try {
     const res = await fetch(withPrinterParam('/api/spoolman/spools', props.printerId), { signal: spoolAbort.signal })
     const data = await res.json().catch(() => ({}))
+    if (!res.ok) throw new Error(data.error || 'Spoolman-Spulen konnten nicht geladen werden.')
     spoolList.value = Array.isArray(data?.spools) ? data.spools : []
-  } catch {
+  } catch (err) {
+    if (err?.name === 'AbortError') return
     spoolList.value = []
+    spoolError.value = err?.message || 'Spoolman-Spulen konnten nicht geladen werden.'
   } finally {
     loadingSpools.value = false
   }
@@ -439,9 +481,34 @@ const enabled = computed(() => props.online && props.status?.klipperState === 'r
 const moving = computed(
   () => ['printing', 'paused'].includes(props.status?.printState) || props.status?.idleState === 'Printing' || props.status?.loadWatchActive,
 )
-const motion = computed(() => enabled.value && !moving.value && !props.status?.detectionMismatch && props.status?.toolchangerState !== 'error')
+const hasToolForMotion = computed(
+  () => !isToolchanger.value || (props.status?.active != null && props.status?.toolchangerState === 'ready'),
+)
+const hasToolForHoming = computed(
+  () =>
+    !isToolchanger.value ||
+    props.status?.active != null ||
+    (props.status?.homingCanInitialize && props.status?.detected != null),
+)
+const motion = computed(
+  () =>
+    enabled.value &&
+    !moving.value &&
+    !props.status?.detectionConflict &&
+    !props.status?.detectionMismatch &&
+    props.status?.toolchangerState !== 'error' &&
+    props.status?.toolchangerState !== 'changing' &&
+    hasToolForMotion.value,
+)
 const homing = computed(
-  () => enabled.value && !moving.value && (!props.status?.detectionMismatch || props.status?.homingCanInitialize) && props.status?.toolchangerState !== 'error',
+  () =>
+    enabled.value &&
+    !moving.value &&
+    !props.status?.detectionConflict &&
+    (!props.status?.detectionMismatch || props.status?.homingCanInitialize) &&
+    props.status?.toolchangerState !== 'error' &&
+    props.status?.toolchangerState !== 'changing' &&
+    hasToolForHoming.value,
 )
 const allHomed = computed(() => ['x', 'y', 'z'].every(a => props.status?.homedAxes?.includes(a)))
 
@@ -521,6 +588,7 @@ function openNozzleNumpad(toolId = 0) {
     initialValue: toolObj.target ?? 0,
     min: 0,
     max,
+    confirmPresets: isPrintActive.value,
     presets: [
       { label: t('Aus'), value: 0 },
       { label: '140°', value: 140 },
@@ -542,6 +610,7 @@ function openBedNumpad() {
     initialValue: bed.value.target ?? 0,
     min: 0,
     max,
+    confirmPresets: isPrintActive.value,
     presets: [
       { label: t('Aus'), value: 0 },
       { label: '60°', value: 60 },
@@ -609,6 +678,16 @@ function handleStandbyCooldown() {
   }
   resetStandbyCooldownConfirm()
   props.send({ action: 'heaters_off' })
+}
+
+function format1ToolPresetSummary(preset) {
+  const e = Number.isFinite(preset?.tools?.[0]) ? `${Math.round(preset.tools[0])}°` : '—'
+  const b = Number.isFinite(preset?.bed) ? `${Math.round(preset.bed)}°` : '—'
+  const c =
+    props.status?.capabilities?.chamberHeater && Number.isFinite(preset?.chamber) && preset.chamber > 0
+      ? ` · K${Math.round(preset.chamber)}°`
+      : ''
+  return `${e}/${b}${c}`
 }
 
 function apply1ToolPreset(preset) {
@@ -720,7 +799,7 @@ onBeforeUnmount(() => {
 
     <div class="touch-hud-right">
       <div class="touch-hud-temps" :class="{ three: chamberTemp != null }">
-        <button type="button" class="touch-mini-card" @click="openNozzleNumpad(activeToolId)">
+        <button type="button" class="touch-mini-card" :disabled="!enabled" @click="openNozzleNumpad(activeToolId)">
           <span class="touch-mini-label">
             <Flame :size="13" />{{ isToolchanger ? `T${activeToolId}` : t('Düse') }}
           </span>
@@ -728,7 +807,7 @@ onBeforeUnmount(() => {
             {{ tempInt(activeToolObj.temperature) }}<small>/{{ activeToolObj.target ? `${Math.round(activeToolObj.target)}°` : t('Aus') }}</small>
           </strong>
         </button>
-        <button type="button" class="touch-mini-card" @click="openBedNumpad">
+        <button type="button" class="touch-mini-card" :disabled="!enabled" @click="openBedNumpad">
           <span class="touch-mini-label"><Thermometer :size="13" />{{ t('Bett') }}</span>
           <strong>
             {{ tempInt(bed.temperature) }}<small>/{{ bed.target ? `${Math.round(bed.target)}°` : t('Aus') }}</small>
@@ -1016,11 +1095,11 @@ onBeforeUnmount(() => {
         }}
       </button>
       <button
-        v-if="status?.spoolman?.available"
+        v-if="status?.spoolman?.available && status?.spoolman?.connected"
         type="button"
         class="touch-pill-btn"
         :disabled="!canWrite || !online"
-        @click="openSpoolPicker"
+        @click="openSpoolPicker()"
       >
         <span
           v-if="status.spoolman.activeSpool?.color"
@@ -1042,7 +1121,7 @@ onBeforeUnmount(() => {
         @click="apply1ToolPreset(preset)"
       >
         <strong>{{ preset.name }}</strong>
-        <small>{{ preset.tools?.[0] ?? '—' }}/{{ preset.bed ?? '—' }}°</small>
+        <small>{{ format1ToolPresetSummary(preset) }}</small>
       </button>
       <button
         type="button"
@@ -1209,11 +1288,13 @@ onBeforeUnmount(() => {
             aria-hidden="true"
           />
           <Disc v-else :size="16" />
-          {{
-            sheetTool.spool
-              ? `Spoolman: ${sheetTool.spool.material ? `${sheetTool.spool.material} · ` : ''}${sheetTool.spool.name || `#${sheetTool.spool.id}`}`
-              : t('Spule zuweisen')
-          }}
+          <span class="touch-truncate">
+            {{
+              sheetTool.spool
+                ? `Spoolman: ${sheetTool.spool.material ? `${sheetTool.spool.material} · ` : ''}${sheetTool.spool.name || `#${sheetTool.spool.id}`}`
+                : t('Spule zuweisen')
+            }}
+          </span>
         </button>
         <button
           v-if="sheetTool.filamentSensorName && sheetTool.filamentEnabled != null"
@@ -1267,7 +1348,9 @@ onBeforeUnmount(() => {
           <strong>{{ sp.name || sp.material || `#${sp.id}` }}</strong>
           <small v-if="sp.remainingWeight != null">{{ Math.round(sp.remainingWeight) }} g</small>
         </button>
-        <p v-if="!loadingSpools && !spoolList.length" class="touch-sheet-note">{{ t('Keine Spulen verfügbar.') }}</p>
+        <p v-if="loadingSpools" class="touch-sheet-note"><Loader2 :size="14" class="spin" /> {{ t('Spulen werden geladen …') }}</p>
+        <p v-else-if="spoolError" class="touch-sheet-note">{{ t(spoolError) }}</p>
+        <p v-else-if="!spoolList.length" class="touch-sheet-note">{{ t('Keine Spulen verfügbar.') }}</p>
       </div>
     </div>
   </div>

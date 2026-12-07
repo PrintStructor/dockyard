@@ -11,6 +11,7 @@ const props = defineProps({
   max: Number,
   online: Boolean,
   ready: Boolean,
+  canWrite: { type: Boolean, default: true },
   pending: Boolean,
   send: Function,
   steppers: { type: Boolean, default: false },
@@ -25,7 +26,7 @@ const inputId = computed(() => `inspector-target-${props.heater || props.tool}`)
 const targetDisplayName = computed(() => props.label || `T${props.tool}`)
 
 const value = computed(() => draft.value ?? (Number.isFinite(props.target) ? String(Math.round(props.target)) : ''))
-const enabled = computed(() => props.online && props.ready && !props.pending && Number.isFinite(props.max))
+const enabled = computed(() => props.online && props.ready && props.canWrite && !props.pending && Number.isFinite(props.max))
 const valid = computed(
   () => value.value !== '' && Number.isInteger(Number(value.value)) && Number(value.value) >= 0 && Number(value.value) <= props.max,
 )

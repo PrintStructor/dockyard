@@ -159,11 +159,15 @@ function editTempFan(sensor) {
 const chamberCap = computed(() => props.status?.capabilities?.chamberHeater ?? null)
 
 function isMixedPreset(preset) {
-  if (!Array.isArray(preset?.tools)) return false
-  const defined = preset.tools.filter(v => Number.isFinite(v))
-  if (defined.length <= 1) return false
-  const first = Math.round(defined[0])
-  return defined.some(v => Math.round(v) !== first)
+  if (!Array.isArray(preset?.tools) || preset.tools.length <= 1) return false
+  const count = Math.max(tools.value.length, preset.tools.length)
+  if (count <= 1) return false
+  const normalized = Array.from({ length: count }, (_, idx) => {
+    const v = preset.tools[idx]
+    return Number.isFinite(v) && v > 0 ? Math.round(v) : null
+  })
+  const first = normalized[0]
+  return normalized.some(v => v !== first)
 }
 
 function presetSummary(preset) {

@@ -623,7 +623,7 @@ function markActivity() {
 }
 
 function triggerSleep() {
-  if (klipperNeedsRecovery.value || showToolchangerError.value) return
+  if (klipperNeedsRecovery.value || showToolchangerError.value || status.value?.control?.job?.uncertain) return
   closeNumpad()
   printerPickerOpen.value = false
   sleeping.value = true
@@ -667,6 +667,7 @@ onMounted(() => {
       !showToolchangerError.value &&
       !activePrompt.value?.open &&
       !activeJob.value &&
+      !status.value?.control?.job?.uncertain &&
       !numpad.value.open &&
       Date.now() - lastActivityAt >= touchConfig.sleepSeconds * 1000
     ) {

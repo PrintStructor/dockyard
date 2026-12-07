@@ -312,11 +312,11 @@ export function commandFor(input, raw) {
     const isRecoveryMacro = /^(?:INITIALIZE_TOOLCHANGER|STOP_CRASH_DETECTION|CANCEL_PRINT)$/i.test(macroUpper)
     if (printState === 'paused' && macroUpper !== 'CANCEL_PRINT') {
       const dangerousPausedName =
-        /^(?:G28|G32|CG28|M84|M18|DISABLE_MOTORS|SAVE_CONFIG|FIRMWARE_RESTART|RESTART|QUAD_GANTRY_LEVEL|FINE_QUAD_GANTRY_LEVEL|Z_TILT_ADJUST|BED_MESH_CALIBRATE|PRINT_START|START_PRINT|PRINT_END|END_PRINT|PARK_TOOLHEAD|PICKUP_TOOL|T[0-7]|HOME_.*|NUDGE_.*|BEACON_CALIBRATE.*|BEACON_AUTO_CALIBRATE.*|BEACON_POKE.*|BEACON_MEASURE.*|SHAPER_CALIBRATE.*|AXES_SHAPER.*|COMPARE_BELTS.*|CREATE_VIBRATIONS.*|BED_SCREWS_ADJUST|SCREWS_TILT_CALCULATE|PROBE_CALIBRATE|Z_ENDSTOP_CALIBRATE|TEST_SPEED|PID_CALIBRATE.*)$/i.test(
+        /^(?:G28|G32|CG28|M84|M18|DISABLE_MOTORS|SET_STEPPER_ENABLE|SAVE_CONFIG|FIRMWARE_RESTART|RESTART|QUAD_GANTRY_LEVEL|FINE_QUAD_GANTRY_LEVEL|Z_TILT_ADJUST|BED_MESH_CALIBRATE|PRINT_START|START_PRINT|PRINT_END|END_PRINT|PARK_TOOLHEAD|PICKUP_TOOL|SELECT_TOOL|UNSELECT_TOOL|CHANGE_TOOL|LOAD_FILAMENT|UNLOAD_FILAMENT|CLEAN_NOZZLE|PURGE_NOZZLE|LOAD_WATCH|T[0-7]|HOME_.*|NUDGE_.*|BEACON_CALIBRATE.*|BEACON_AUTO_CALIBRATE.*|BEACON_POKE.*|BEACON_MEASURE.*|SHAPER_CALIBRATE.*|AXES_SHAPER.*|COMPARE_BELTS.*|CREATE_VIBRATIONS.*|BED_SCREWS_ADJUST|SCREWS_TILT_CALCULATE|PROBE_CALIBRATE|Z_ENDSTOP_CALIBRATE|TEST_SPEED|PID_CALIBRATE.*)$/i.test(
           macroUpper,
         )
       const dangerousPausedBody =
-        /\b(?:G28|G32|CG28|M84|M18|DISABLE_MOTORS|SAVE_CONFIG|FIRMWARE_RESTART|RESTART|QUAD_GANTRY_LEVEL|Z_TILT_ADJUST|BED_MESH_CALIBRATE|PID_CALIBRATE|SHAPER_CALIBRATE|PARK_TOOLHEAD|PICKUP_TOOL|BEACON_AUTO_CALIBRATE)\b/i.test(
+        /\b(?:G28|G32|CG28|M84|M18|DISABLE_MOTORS|SET_STEPPER_ENABLE|SAVE_CONFIG|FIRMWARE_RESTART|RESTART|QUAD_GANTRY_LEVEL|Z_TILT_ADJUST|BED_MESH_CALIBRATE|PID_CALIBRATE|SHAPER_CALIBRATE|PARK_TOOLHEAD|PICKUP_TOOL|SELECT_TOOL|UNSELECT_TOOL|CHANGE_TOOL|T[0-7]|_GOTO_PURGE_POS|CLEAN_NOZZLE|PURGE_NOZZLE|BEACON_AUTO_CALIBRATE)\b/i.test(
           macroGcode,
         )
       if (dangerousPausedName || dangerousPausedBody) {
@@ -331,16 +331,40 @@ export function commandFor(input, raw) {
       if (conflict && !/^(?:STOP_CRASH_DETECTION|CANCEL_PRINT)$/i.test(macroUpper)) {
         fail('Mehrere Werkzeuge melden eine Verbindung. Erkennung prüfen.', 409)
       }
+      if (tcMacro.status === 'changing' && !/^(?:STOP_CRASH_DETECTION|CANCEL_PRINT)$/i.test(macroUpper)) {
+        fail('Werkzeugwechsel läuft gerade. Bitte warten.', 409)
+      }
+      if (macroUpper === 'INITIALIZE_TOOLCHANGER' && printState === 'paused' && tcMacro.status !== 'error') {
+        fail('INITIALIZE_TOOLCHANGER ist während einer Druckpause nur im Toolchanger-Fehlerzustand erlaubt.', 409)
+      }
       if (!isRecoveryMacro) {
         if (tcMacro.status === 'error') {
           fail('Toolchanger ist im Fehlerzustand. Zuerst initialisieren oder Fehler beheben.', 409)
         }
-        if (tcMacro.status === 'changing') {
-          fail('Werkzeugwechsel läuft gerade. Bitte warten.', 409)
-        }
         if (tcMacro.has_detection && tcMacro.tool_number !== tcMacro.detected_tool_number) {
           fail('Werkzeugerkennung stimmt nicht mit dem aktiven Werkzeug überein.', 409)
         }
+        const emptyShuttleMacro = !(Number.isInteger(tcMacro.tool_number) && tcMacro.tool_number >= 0)
+        if (
+          emptyShuttleMacro &&
+          (/^(?:G32|CG28|QUAD_GANTRY_LEVEL|FINE_QUAD_GANTRY_LEVEL|Z_TILT_ADJUST|BED_MESH_CALIBRATE)$/i.test(macroUpper) ||
+            /\b(?:G32|QUAD_GANTRY_LEVEL|Z_TILT_ADJUST|BED_MESH_CALIBRATE)\b/i.test(macroGcode))
+        ) {
+          fail('Kein Werkzeug aufgenommen. Für Leveling/Bettvermessung muss ein Werkzeug aktiv sein.', 409)
+        }
+      }
+    }
+    if (macroUpper === 'RESUME') {
+      const homedMacro = raw.toolhead?.homed_axes ?? ''
+      if (![...'xyz'].every(axis => homedMacro.includes(axis))) {
+        fail('Achsen nicht referenziert. Druck am Gerät prüfen.', 409)
+      }
+      if (
+        tcMacro &&
+        (tcMacro.status !== 'ready' ||
+          !(Number.isInteger(tcMacro.detected_tool_number) && tcMacro.detected_tool_number >= 0))
+      ) {
+        fail('Toolchanger und Werkzeugerkennung vor dem Fortsetzen prüfen.', 409)
       }
     }
     const paramParts = []
@@ -568,7 +592,7 @@ export function commandFor(input, raw) {
   }
   const tcEmptyShuttle =
     Boolean(tc) &&
-    (tc.tool_number === -1 || tc.tool_number === null) &&
+    !(Number.isInteger(tc.tool_number) && tc.tool_number >= 0) &&
     !(
       action === 'home' &&
       canHomeBeforeInitialization(raw) &&
@@ -579,6 +603,14 @@ export function commandFor(input, raw) {
   let script
   let label
   let asyncJob = false
+
+  const axisCoordOffset = idx => {
+    const machinePos = raw.toolhead?.position?.[idx]
+    const gcodePos = raw.gcode_move?.gcode_position?.[idx]
+    const homingOrigin = raw.gcode_move?.homing_origin?.[idx]
+    if (finite(machinePos) && finite(gcodePos)) return machinePos - gcodePos
+    return finite(homingOrigin) ? homingOrigin : 0
+  }
 
   if (action === 'home') {
     if (!['all', 'xy', 'x', 'y', 'z'].includes(input.axis)) fail('Ungültige Homing-Achse.')
@@ -599,8 +631,10 @@ export function commandFor(input, raw) {
     const min = raw.toolhead?.axis_minimum?.[i]
     const max = raw.toolhead?.axis_maximum?.[i]
     if (![position, min, max].every(finite)) fail('Achsenposition oder Verfahrgrenzen unbekannt.', 409)
-    const effectiveMin = input.axis === 'z' ? Math.max(0, min) : min
-    if (position + input.distance < effectiveMin || position + input.distance > max) {
+    // Enforce BOTH machine Z >= 0 AND G-code Z >= 0 so positive tool/babystep Z-offsets cannot crash into PEI.
+    const coordOffset = axisCoordOffset(i)
+    const effectiveMin = input.axis === 'z' ? Math.max(0, min, coordOffset) : min
+    if (position + input.distance < effectiveMin - 1e-6 || position + input.distance > max + 1e-6) {
       fail('Dieser Schritt überschreitet den Verfahrbereich.', 409)
     }
     const axis = input.axis.toUpperCase()
@@ -616,26 +650,18 @@ export function commandFor(input, raw) {
     const min = raw.toolhead?.axis_minimum?.[i]
     const max = raw.toolhead?.axis_maximum?.[i]
     if (![min, max].every(finite)) fail('Achsenposition oder Verfahrgrenzen unbekannt.', 409)
-    const effectiveMin = input.axis === 'z' ? Math.max(0, min) : min
-    if (input.target < effectiveMin || input.target > max) {
+    // UI displays & validates machine coordinates (toolhead.position), while G90 G1 uses G-code coordinates
+    // shifted by homing_origin / tool offsets. Clamp Z to Math.max(0, min, coordOffset) so neither negative
+    // nor positive Z-offsets can drive the nozzle below machine Z=0 or G-code Z=0 into the PEI bed.
+    const coordOffset = axisCoordOffset(i)
+    const effectiveMin = input.axis === 'z' ? Math.max(0, min, coordOffset) : min
+    if (input.target < effectiveMin - 1e-6 || input.target > max + 1e-6) {
       fail('Dieser Schritt überschreitet den Verfahrbereich.', 409)
     }
     const target = Number(input.target.toFixed(3)) || 0
-    if (target < effectiveMin || target > max) {
+    if (target < effectiveMin - 1e-6 || target > max + 1e-6) {
       fail('Dieser Schritt überschreitet den Verfahrbereich.', 409)
     }
-    // UI displays & validates machine coordinates (toolhead.position), while G90 G1 uses G-code coordinates
-    // shifted by homing_origin / tool offsets. Convert machine target -> G-code coordinate so negative tool
-    // Z-offsets never drive the nozzle below machine Z=0 into the PEI bed.
-    const machinePos = raw.toolhead?.position?.[i]
-    const gcodePos = raw.gcode_move?.gcode_position?.[i]
-    const homingOrigin = raw.gcode_move?.homing_origin?.[i]
-    const coordOffset =
-      finite(machinePos) && finite(gcodePos)
-        ? machinePos - gcodePos
-        : finite(homingOrigin)
-          ? homingOrigin
-          : 0
     const gcodeTarget = Number((target - coordOffset).toFixed(3)) || 0
     const axis = input.axis.toUpperCase()
     const feed = input.axis === 'z' ? 600 : 3000

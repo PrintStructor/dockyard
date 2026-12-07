@@ -41,8 +41,16 @@ const page = ref(0)
 const selectedFile = ref(null)
 const selectedMeta = ref(null)
 const loadingMeta = ref(false)
+const confirmPreheat = ref(false)
 let filesAbort = null
 let metaAbort = null
+let confirmPreheatTimer = null
+
+function resetPreheatConfirm() {
+  confirmPreheat.value = false
+  clearTimeout(confirmPreheatTimer)
+  confirmPreheatTimer = null
+}
 
 async function loadFiles(dir = activeFolder.value) {
   filesAbort?.abort()
@@ -94,6 +102,7 @@ onMounted(() => loadFiles())
 onBeforeUnmount(() => {
   filesAbort?.abort()
   metaAbort?.abort()
+  resetPreheatConfirm()
 })
 
 // Immediate folders + files in activeFolder so folders #5+ are 100% reachable AND thumbnails load inside subfolders!
@@ -179,6 +188,7 @@ async function openConfirm(file) {
 
 function closeConfirm() {
   metaAbort?.abort()
+  resetPreheatConfirm()
   selectedFile.value = null
   selectedMeta.value = null
 }
@@ -261,14 +271,21 @@ const gcodePreheatPlan = computed(() => {
   if (usedTools.value.length > 0) {
     for (const u of usedTools.value) {
       if (!Number.isInteger(u.id) || u.id < 0 || u.id >= toolCount) continue
-      const temp = Number.isFinite(u.nozzleTemp) ? Math.round(u.nozzleTemp) : defaultNozzle
+      const temp = Number.isFinite(u.temp) ? Math.round(u.temp) : defaultNozzle
       const max = toolMax[u.id]
       if (temp != null && temp > 0 && max != null && temp <= max) {
         toolTargets[u.id] = temp
       }
     }
-  } else if (defaultNozzle != null && defaultNozzle > 0 && toolMax[0] != null && defaultNozzle <= toolMax[0]) {
-    toolTargets[0] = defaultNozzle
+  } else if (defaultNozzle != null && defaultNozzle > 0) {
+    const fallbackTool = props.status.isToolchanger
+      ? Number.isInteger(props.status.active) && props.status.active >= 0
+        ? props.status.active
+        : null
+      : 0
+    if (fallbackTool != null && toolMax[fallbackTool] != null && defaultNozzle <= toolMax[fallbackTool]) {
+      toolTargets[fallbackTool] = defaultNozzle
+    }
   }
 
   const bedRaw = Number.isFinite(meta.firstLayerBedTemp) ? Math.round(meta.firstLayerBedTemp) : null
@@ -290,6 +307,10 @@ const gcodePreheatPlan = computed(() => {
   return { payload }
 })
 
+const preheatNeedsConfirm = computed(
+  () => preflightWarnings.value.length > 0 || usedTools.value.length > 1,
+)
+
 const canPreheatFromGcode = computed(
   () =>
     Boolean(gcodePreheatPlan.value) &&
@@ -304,6 +325,13 @@ const canPreheatFromGcode = computed(
 
 async function preheatFromGcode() {
   if (!canPreheatFromGcode.value || !gcodePreheatPlan.value) return
+  if (preheatNeedsConfirm.value && !confirmPreheat.value) {
+    confirmPreheat.value = true
+    clearTimeout(confirmPreheatTimer)
+    confirmPreheatTimer = setTimeout(resetPreheatConfirm, 6000)
+    return
+  }
+  resetPreheatConfirm()
   await props.send(gcodePreheatPlan.value.payload)
 }
 
@@ -489,18 +517,18 @@ async function startSelectedPrint() {
           </div>
         </div>
 
-        <div class="touch-confirm-actions" :class="{ three: Boolean(gcodePreheatPlan) }">
+        <div class="touch-confirm-actions three">
           <button type="button" class="touch-btn touch-btn-lg touch-btn-ghost" @click="closeConfirm">
             <X :size="18" />{{ t('Abbrechen') }}
           </button>
           <button
-            v-if="gcodePreheatPlan"
             type="button"
-            class="touch-btn touch-btn-lg touch-btn-surface"
-            :disabled="!canPreheatFromGcode"
+            class="touch-btn touch-btn-lg"
+            :class="confirmPreheat ? 'touch-btn-amber' : 'touch-btn-surface'"
+            :disabled="loadingMeta || !canPreheatFromGcode"
             @click="preheatFromGcode"
           >
-            <Flame :size="18" />{{ t('Vorheizen') }}
+            <Flame :size="18" />{{ confirmPreheat ? t('Wirklich?') : t('Vorheizen') }}
           </button>
           <button
             type="button"

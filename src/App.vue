@@ -370,9 +370,11 @@ onBeforeUnmount(() => {
   window.removeEventListener('hashchange', handleHashChange)
   document.removeEventListener('pointerdown', onGlobalPointerDown)
   document.removeEventListener('keydown', onGlobalKeydown)
+  announcementsAbort?.abort()
   clearInterval(clockTimer)
   clearTimeout(recoveryConfirmTimer)
   clearTimeout(saveConfigConfirmTimer)
+  clearTimeout(tcRecoverTimer)
 })
 
 const activeJob = computed(() => {
@@ -1070,7 +1072,7 @@ async function acknowledgeUncertain() {
           class="nav-count-badge"
           :title="t('{0} ungelesene Moonraker-Meldungen', [unreadAnnouncementsCount])"
         >
-          {{ unreadAnnouncementsCount }}
+          <span aria-hidden="true">{{ unreadAnnouncementsCount }}</span>
           <span class="sr-only">{{ t('{0} ungelesene Moonraker-Meldungen', [unreadAnnouncementsCount]) }}</span>
         </span>
         <span
@@ -1594,12 +1596,14 @@ async function acknowledgeUncertain() {
                   </div>
                 </div>
                 <TemperatureTarget
+                  :key="`bed-${printerSwitchKey}`"
                   heater="heater_bed"
                   :label="t('Druckbett')"
                   :target="status.bed?.target"
                   :max="status.capabilities?.bedMax"
                   :online="online"
                   :ready="status.klipperState === 'ready'"
+                  :can-write="canWrite"
                   :pending="pending || !!status.control?.job"
                   :send="send"
                   :steppers="displayMode"
@@ -1664,6 +1668,7 @@ async function acknowledgeUncertain() {
                 :max="status?.capabilities?.toolMax?.[selected]"
                 :online="online"
                 :ready="status?.klipperState === 'ready'"
+                :can-write="canWrite"
                 :pending="pending || !!status?.control?.job"
                 :send="send"
                 :steppers="displayMode"

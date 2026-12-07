@@ -236,7 +236,7 @@ function renderFrame() {
     needsRender = false
   }
   if (moved || isInteracting) {
-    rafId = requestAnimationFrame(renderFrame)
+    invalidate()
   }
 }
 
@@ -406,7 +406,7 @@ onBeforeUnmount(() => {
 
     <p v-if="webglError" class="muted" style="margin: 10px 0 0">{{ t(webglError) }}</p>
     <div
-      v-else
+      v-show="!webglError"
       ref="containerEl"
       class="mesh-3d-viewport"
       role="img"

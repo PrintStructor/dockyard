@@ -5,6 +5,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { normalizePresets, applyMainsailPresetMutation } from '../server/presets.mjs'
+import { setToolSpoolmanSpool } from '../server/spoolman.mjs'
 import { commandFor, capabilities, findChamberController } from '../server/control.mjs'
 import { normalizeAnnouncements } from '../server/machine.mjs'
 import { createSettingsStore } from '../server/settings.mjs'
@@ -300,14 +301,26 @@ test('Paket D3 HTTP: per-tool Spoolman assignment & Moonraker announcements list
     assert.equal(status.tools[1].material?.type, 'ABS')
     assert.equal(status.tools[1].material?.color, '#c5f76b')
 
-    // 3. Assign spool 7 to active T0 -> DOES sync globalSpoolId
+    // 3. Assign spool 12 to T0 without live snapshot -> updates DB without clobbering globalSpoolId (7)
     const setT0 = await fetch(`${base}/api/spoolman/active`, {
       method: 'POST',
       headers: { Origin: base, 'Content-Type': 'application/json', 'X-Cockpit-Request': '1' },
-      body: JSON.stringify({ tool: 0, spoolId: 7 }),
+      body: JSON.stringify({ tool: 0, spoolId: 12 }),
     })
     assert.equal(setT0.status, 200)
-    assert.equal(toolSpoolsDb[0], 7)
+    assert.equal(toolSpoolsDb[0], 12)
+    assert.equal(globalSpoolId, 7)
+
+    // 3b. Direct syncGlobal: true for active tool DOES change globalSpoolId (7 -> 12), and global POST changes it back (12 -> 7)
+    await setToolSpoolmanSpool('http://127.0.0.1:7125', 0, 12, fakeFetch, { syncGlobal: true })
+    assert.equal(globalSpoolId, 12)
+    const setGlobal = await fetch(`${base}/api/spoolman/active`, {
+      method: 'POST',
+      headers: { Origin: base, 'Content-Type': 'application/json', 'X-Cockpit-Request': '1' },
+      body: JSON.stringify({ spoolId: 7 }),
+    })
+    assert.equal(setGlobal.status, 200)
+    assert.equal(globalSpoolId, 7)
 
     // 4. Announcements list + CSRF check + dismiss
     const annList = await fetch(`${base}/api/system/announcements`)

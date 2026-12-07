@@ -233,7 +233,15 @@ export function applyMainsailPresetMutation(currentDb, payload) {
     throw new Error('Kammer-Preset muss zwischen 0 und 120 °C liegen.')
   }
 
-  const id = existingKey ?? `dockyard_${name.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '') || Date.now()}`
+  let id = existingKey
+  if (!id) {
+    const baseSlug = `dockyard_${name.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '') || Date.now()}`
+    id = baseSlug
+    let suffix = 2
+    while (Object.hasOwn(existingMap, id)) {
+      id = `${baseSlug}_${suffix++}`
+    }
+  }
   const prevValues = existingMap[id]?.values && typeof existingMap[id].values === 'object' ? { ...existingMap[id].values } : {}
   const nextValues = {
     ...prevValues,

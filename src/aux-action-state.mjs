@@ -39,6 +39,13 @@ export function auxActionReason(status, action, online = true, pending = false) 
       return 'Zuerst alle Achsen homen.'
     }
     if (
+      [...'xyz'].every(axis => status.homedAxes?.includes(axis)) &&
+      Number.isFinite(status.position?.[2]) &&
+      status.position[2] > 300
+    ) {
+      return 'Für die Einlegehilfe muss die aktuelle Z-Position höchstens 300 mm sein.'
+    }
+    if (
       status.tools?.length !== 6 ||
       status.tools.some(tool => tool.filamentEnabled !== true || tool.filamentDetected == null)
     ) {
@@ -190,7 +197,10 @@ export function quickJogReason(status, axis, distance, online = true, pending = 
   const min = status.axisMinimum?.[index]
   const max = status.axisMaximum?.[index]
   if (![pos, min, max].every(Number.isFinite)) return 'Achsenposition oder Verfahrgrenzen unbekannt.'
-  const effectiveMin = axis === 'z' ? Math.max(0, min) : min
-  if (pos + distance < effectiveMin || pos + distance > max) return 'Dieser Schritt überschreitet den Verfahrbereich.'
+  const positiveZOffset = axis === 'z' && Number.isFinite(status.zOffset) && status.zOffset > 0 ? status.zOffset : 0
+  const effectiveMin = axis === 'z' ? Math.max(0, min, positiveZOffset) : min
+  if (pos + distance < effectiveMin - 1e-6 || pos + distance > max + 1e-6) {
+    return 'Dieser Schritt überschreitet den Verfahrbereich.'
+  }
   return ''
 }

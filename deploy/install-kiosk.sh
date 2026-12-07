@@ -122,7 +122,11 @@ EOF
 chown "$TARGET_USER:$TARGET_GROUP" "$ENV_FILE"
 
 echo "==> Installiere DSI-Backlight udev-Regel (video-Gruppe) …"
-usermod -aG video "$TARGET_USER" 2>/dev/null || true
+VIDEO_GROUP_ADDED=0
+if ! id -nG "$TARGET_USER" 2>/dev/null | grep -qw video; then
+  usermod -aG video "$TARGET_USER" 2>/dev/null || true
+  VIDEO_GROUP_ADDED=1
+fi
 cat > /etc/udev/rules.d/99-dockyard-backlight.rules <<'EOF'
 SUBSYSTEM=="backlight", ACTION=="add|change", RUN+="/bin/chgrp video /sys/class/backlight/%k/brightness /sys/class/backlight/%k/bl_power", RUN+="/bin/chmod g+w /sys/class/backlight/%k/brightness /sys/class/backlight/%k/bl_power"
 EOF
@@ -185,6 +189,9 @@ stop_competing_screens
 
 echo "==> Aktiviere und starte dockyard-kiosk.service …"
 systemctl daemon-reload
+if systemctl is-active --quiet dockyard.service 2>/dev/null; then
+  systemctl restart dockyard.service || true
+fi
 systemctl enable dockyard-kiosk.service
 systemctl restart dockyard-kiosk.service
 sleep 2
@@ -192,5 +199,8 @@ systemctl --no-pager status dockyard-kiosk.service | head -n 15 || true
 
 echo ""
 echo "FERTIG! DOCKYARD 800x480 Touch HMI startet jetzt auf dem DSI-Display."
+if [[ "$VIDEO_GROUP_ADDED" -eq 1 ]]; then
+  echo "Hinweis: $TARGET_USER wurde der video-Gruppe hinzugefügt. Falls der Dockyard-Server als User-Service läuft, greift die Hardware-Helligkeit erst nach einem Neustart des Pi."
+fi
 echo "Zurück zu HelixScreen jederzeit mit:"
 echo "  sudo $SCRIPT_DIR/install-kiosk.sh --restore-helix"

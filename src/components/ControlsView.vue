@@ -414,9 +414,26 @@ const showStandbyTuning = computed(() => props.online && !isPrintActive.value)
 const moving = computed(
   () => ['printing', 'paused'].includes(props.status?.printState) || props.status?.idleState === 'Printing' || props.status?.loadWatchActive,
 )
-const motion = computed(() => enabled.value && !moving.value && !props.status?.detectionMismatch)
+const motion = computed(
+  () =>
+    enabled.value &&
+    !moving.value &&
+    !props.status?.detectionConflict &&
+    !props.status?.detectionMismatch &&
+    props.status?.toolchangerState !== 'error' &&
+    props.status?.toolchangerState !== 'changing',
+)
 const homing = computed(
-  () => enabled.value && !moving.value && (!props.status?.detectionMismatch || props.status?.homingCanInitialize),
+  () =>
+    enabled.value &&
+    !moving.value &&
+    !props.status?.detectionConflict &&
+    (!props.status?.detectionMismatch || props.status?.homingCanInitialize) &&
+    props.status?.toolchangerState !== 'error' &&
+    props.status?.toolchangerState !== 'changing' &&
+    (!props.status?.isToolchanger ||
+      props.status?.active != null ||
+      (props.status?.homingCanInitialize && props.status?.detected != null)),
 )
 const homed = axis => props.status?.homedAxes?.includes(axis) === true
 const allHomed = computed(() => [...'xyz'].every(homed))
@@ -434,7 +451,12 @@ const axisLive = axis => {
 }
 const axisMin = axis => {
   const v = props.status?.axisMinimum?.[axisIndex(axis)]
-  return Number.isFinite(v) ? v : null
+  if (!Number.isFinite(v)) return null
+  if (axis === 'z') {
+    const posZOff = Number.isFinite(props.status?.zOffset) && props.status.zOffset > 0 ? props.status.zOffset : 0
+    return Math.max(0, v, posZOff)
+  }
+  return v
 }
 const axisMax = axis => {
   const v = props.status?.axisMaximum?.[axisIndex(axis)]
@@ -854,9 +876,6 @@ watch(motion, allowed => {
                 :disabled="presetSaving"
               />
             </label>
-            <button type="submit" class="subtle-button" :disabled="presetSaving || !presetNameDraft.trim()">
-              <Check :size="13" />{{ t('Speichern') }}
-            </button>
             <div v-if="!isSingleTool && presetPerToolMode" class="preset-tool-grid">
               <label v-for="id in toolIds" :key="id" class="single-preset-num">
                 <span>T{{ id }}</span>
@@ -870,6 +889,9 @@ watch(motion, allowed => {
                 />
               </label>
             </div>
+            <button type="submit" class="subtle-button" :disabled="presetSaving || !presetNameDraft.trim()">
+              <Check :size="13" />{{ t('Speichern') }}
+            </button>
           </form>
           <p v-if="presetEditorError" class="system-inline-error" style="margin: 0">{{ t(presetEditorError) }}</p>
         </section>

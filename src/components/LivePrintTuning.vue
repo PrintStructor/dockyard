@@ -83,6 +83,26 @@ function resetSaveZConfirm() {
   saveZTimer = null
 }
 
+watch(
+  () => props.status?.saveConfigPending,
+  pending => {
+    if (pending === false) lastSavedZ.value = null
+  },
+)
+watch(
+  () => props.status?.zOffset,
+  next => {
+    if (
+      props.status?.capabilities?.zOffsetSaveTarget !== 'beacon' &&
+      lastSavedZ.value != null &&
+      next != null &&
+      Math.abs(next - lastSavedZ.value) >= 1e-5
+    ) {
+      lastSavedZ.value = null
+    }
+  },
+)
+
 onBeforeUnmount(() => {
   resetCancelConfirm()
   resetExcludeConfirm()
@@ -648,6 +668,7 @@ async function requestOrRunExclude(name) {
             :title="confirmResetZ ? t('Nochmal klicken zum Zurücksetzen') : t('Live-Z-Offset zurücksetzen')"
             :aria-label="t('Live-Z-Offset zurücksetzen')"
             @click="resetZ"
+            @keydown.esc="resetZConfirm"
           >
             <RotateCcw :size="13" />
           </button>
@@ -656,7 +677,13 @@ async function requestOrRunExclude(name) {
             type="button"
             class="subtle-button tuning-savez-btn"
             :class="{ confirming: confirmSaveZ }"
-            :disabled="!canSaveZ || (lastSavedZ != null && zOffset != null && Math.abs(lastSavedZ - zOffset) < 1e-5)"
+            :disabled="
+              !canSaveZ ||
+              (lastSavedZ != null &&
+                (status?.capabilities?.zOffsetSaveTarget === 'beacon'
+                  ? status?.saveConfigPending === true
+                  : zOffset != null && Math.abs(lastSavedZ - zOffset) < 1e-5))
+            "
             :title="
               confirmSaveZ
                 ? t('Nochmal klicken zum Übernehmen')
@@ -666,6 +693,7 @@ async function requestOrRunExclude(name) {
             "
             :aria-label="t('Z-Offset übernehmen')"
             @click="saveZOffset"
+            @keydown.esc="resetSaveZConfirm"
           >
             <Save :size="13" />
           </button>
@@ -766,13 +794,23 @@ async function requestOrRunExclude(name) {
         type="button"
         class="subtle-button"
         :class="{ confirming: confirmSaveZ }"
-        :disabled="!canSaveZ || (lastSavedZ !== null && Math.abs(zOffset - lastSavedZ) < 1e-5)"
+        :disabled="
+          !canSaveZ ||
+          (lastSavedZ !== null &&
+            (status?.capabilities?.zOffsetSaveTarget === 'beacon'
+              ? status?.saveConfigPending === true
+              : Math.abs(zOffset - lastSavedZ) < 1e-5))
+        "
         :title="t(saveZTargetLabel)"
         @click="saveZOffset"
+        @keydown.esc="resetSaveZConfirm"
       >
         <Save :size="13" />
         {{
-          lastSavedZ !== null && Math.abs(zOffset - lastSavedZ) < 1e-5
+          lastSavedZ !== null &&
+          (status?.capabilities?.zOffsetSaveTarget === 'beacon'
+            ? status?.saveConfigPending === true
+            : Math.abs(zOffset - lastSavedZ) < 1e-5)
             ? t('Für SAVE_CONFIG vorgemerkt')
             : confirmSaveZ
               ? t('Wirklich übernehmen?')

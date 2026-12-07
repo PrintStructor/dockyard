@@ -72,6 +72,7 @@ function runConfirmed(key, payload) {
 
 // Live console result card for SCREWS_TILT_CALCULATE & PROBE_ACCURACY
 const pendingResultKind = ref('') // 'screws_tilt' | 'probe_accuracy' | ''
+let pendingStartResultId = null
 const calResult = ref(null) // { kind, title, items: [{ label, value, tone }] }
 let consoleAbort = null
 
@@ -147,30 +148,25 @@ async function fetchCalibrationConsoleResult(kind) {
 
 async function runWithConsoleResult(action, kind) {
   if (!canStartMotionCal.value) return
+  pendingStartResultId = props.status?.control?.lastResult?.id ?? null
   pendingResultKind.value = kind
   calResult.value = null
   const ok = await props.send({ action })
   if (!ok) {
     pendingResultKind.value = ''
-    return
-  }
-  // If synchronous or completed right away, load result shortly after
-  if (!props.status?.control?.job) {
-    setTimeout(() => {
-      if (pendingResultKind.value === kind) {
-        fetchCalibrationConsoleResult(kind)
-        pendingResultKind.value = ''
-      }
-    }, 350)
+    pendingStartResultId = null
   }
 }
 
 watch(
-  () => props.status?.control?.lastResult?.id,
-  () => {
-    if (pendingResultKind.value && !props.status?.control?.job) {
-      const kind = pendingResultKind.value
-      pendingResultKind.value = ''
+  () => props.status?.control?.lastResult,
+  res => {
+    if (!pendingResultKind.value || props.status?.control?.job) return
+    if (!res?.id || res.id === pendingStartResultId) return
+    const kind = pendingResultKind.value
+    pendingResultKind.value = ''
+    pendingStartResultId = null
+    if (res.ok === true) {
       fetchCalibrationConsoleResult(kind)
     }
   },
@@ -404,7 +400,15 @@ onBeforeUnmount(() => {
           type="button"
           class="touch-btn touch-cal-card"
           :class="confirmKey === 'nudge_ring' ? 'touch-btn-amber' : 'touch-btn-surface'"
-          :disabled="!enabled || moving || status?.detectionConflict || status?.toolchangerState === 'error' || status?.toolchangerState === 'changing'"
+          :disabled="
+            !enabled ||
+            moving ||
+            status?.detectionConflict ||
+            (status?.detectionMismatch && !status?.homingCanInitialize) ||
+            (status?.isToolchanger && status?.active == null && !(status?.homingCanInitialize && status?.detected != null)) ||
+            status?.toolchangerState === 'error' ||
+            status?.toolchangerState === 'changing'
+          "
           @click="runConfirmed('nudge_ring', { action: 'calibrate_nudge_ring' })"
         >
           <Crosshair :size="18" />
@@ -417,7 +421,15 @@ onBeforeUnmount(() => {
           type="button"
           class="touch-btn touch-cal-card"
           :class="confirmKey === 'nudge_all' ? 'touch-btn-amber' : 'touch-btn-surface'"
-          :disabled="!enabled || moving || status?.detectionConflict || status?.toolchangerState === 'error' || status?.toolchangerState === 'changing'"
+          :disabled="
+            !enabled ||
+            moving ||
+            status?.detectionConflict ||
+            (status?.detectionMismatch && !status?.homingCanInitialize) ||
+            (status?.isToolchanger && status?.active == null && !(status?.homingCanInitialize && status?.detected != null)) ||
+            status?.toolchangerState === 'error' ||
+            status?.toolchangerState === 'changing'
+          "
           @click="runConfirmed('nudge_all', { action: 'calibrate_nudge_all' })"
         >
           <Crosshair :size="18" />

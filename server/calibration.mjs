@@ -130,9 +130,27 @@ function assertCalibrationToolchangerSafe(raw, { requireMounted = true, allowPre
   const explicitNoTool =
     tc.tool_number === -1 ||
     tc.tool_number === null ||
-    (tc.has_detection === true && !(Number.isInteger(tc.tool_number) && tc.tool_number >= 0))
-  if (requireMounted && explicitNoTool) {
+    !(Number.isInteger(tc.tool_number) && tc.tool_number >= 0)
+  const preInitWithDetectedTool =
+    allowPreInit &&
+    canHomeBeforeInitialization(raw) &&
+    Number.isInteger(tc.detected_tool_number) &&
+    tc.detected_tool_number >= 0
+  if (requireMounted && explicitNoTool && !preInitWithDetectedTool) {
     throw new ControlError('Kein Werkzeug aufgenommen. Für diese Kalibrierung muss ein Werkzeug aktiv sein.', 409)
+  }
+}
+
+function assertDockClearanceZ(raw) {
+  if (!raw?.toolchanger) return
+  const homed = raw?.toolhead?.homed_axes ?? ''
+  if (!homed.includes('z')) return
+  const z = raw?.toolhead?.position?.[2]
+  if (!Number.isFinite(z) || z > 300) {
+    throw new ControlError(
+      'Für Werkzeugwechsel-Kalibrierungen muss die aktuelle Z-Position höchstens 300 mm sein.',
+      409,
+    )
   }
 }
 
@@ -231,7 +249,7 @@ export function calibrationCommand(input, raw, caps) {
   if (!nonMotionCalActions.has(action)) {
     const isPid = action === 'calibrate_pid'
     const allowPreInit = action === 'calibrate_nudge_ring' || action === 'calibrate_nudge_all'
-    assertCalibrationToolchangerSafe(raw, { requireMounted: !isPid && !allowPreInit, allowPreInit })
+    assertCalibrationToolchangerSafe(raw, { requireMounted: !isPid, allowPreInit })
   } else if (raw?.['gcode_macro LOAD_WATCH']?.active === 1) {
     throw new ControlError('Einlegehilfe ist scharf. Zuerst mit Fertig beenden.', 409)
   }
@@ -243,6 +261,7 @@ export function calibrationCommand(input, raw, caps) {
   switch (action) {
     case 'calibrate_nudge_ring':
       requireCap('nudgeRing', 'NUDGE_CALIBRATE_RING_XY')
+      assertDockClearanceZ(raw)
       return {
         endpoint: '/printer/gcode/script',
         body: { script: 'NUDGE_CALIBRATE_RING_XY' },
@@ -254,6 +273,7 @@ export function calibrationCommand(input, raw, caps) {
 
     case 'calibrate_nudge_all':
       requireCap('nudgeAll', 'NUDGE_CALIBRATE_ALL_TOOLS_XY')
+      assertDockClearanceZ(raw)
       return {
         endpoint: '/printer/gcode/script',
         body: { script: 'NUDGE_CALIBRATE_ALL_TOOLS_XY' },
@@ -278,6 +298,7 @@ export function calibrationCommand(input, raw, caps) {
       const maxTool = Math.max(0, Math.min(7, (caps?.toolCount ?? detectToolCount(raw)) - 1))
       const tool = assertToolIndex(input.tool, maxTool)
       assertHomedXyz(raw)
+      assertDockClearanceZ(raw)
       return {
         endpoint: '/printer/gcode/script',
         body: { script: `BEACON_CALIBRATE_Z INITIAL_TOOL=${tool}` },
@@ -291,6 +312,7 @@ export function calibrationCommand(input, raw, caps) {
       requireCap('beaconAllZ', 'BEACON_CALIBRATE_ALL_TOOLS_Z')
       if (isBatchRunning(raw)) throw new ControlError('Beacon-Batch-Kalibrierung läuft bereits.', 409)
       assertHomedXyz(raw)
+      assertDockClearanceZ(raw)
       const temp = input.probeTemp === undefined ? 150 : input.probeTemp
       if (!Number.isInteger(temp) || temp < 100 || temp > 220) {
         throw new ControlError('Messtemperatur muss zwischen 100 und 220 °C liegen.', 400)
@@ -307,6 +329,7 @@ export function calibrationCommand(input, raw, caps) {
     case 'calibrate_nozzle_expansion': {
       requireCap('nozzleExpansion', 'BEACON_CALIBRATE_NOZZLE_TEMP_OFFSET')
       assertHomedXyz(raw)
+      assertDockClearanceZ(raw)
       const maxTool = Math.max(0, Math.min(7, (caps?.toolCount ?? detectToolCount(raw)) - 1))
       const tool = assertToolIndex(input.tool, maxTool)
       return {

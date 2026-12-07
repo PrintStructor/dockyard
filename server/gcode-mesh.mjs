@@ -372,7 +372,7 @@ export function createGcodeParser({ filename = '', defaultLayerHeight = 0.2, def
         currentType = line.slice(6).trim().toLowerCase()
       } else if (line.startsWith(';LAYER_CHANGE')) {
         sawLayerMarker = true
-        layer++
+        if (layer < 20_000) layer++
       } else if (line.startsWith(';HEIGHT:')) {
         const h = parseFloat(line.slice(8))
         if (Number.isFinite(h) && h > 0.02 && h < 2) layerHeight = h
@@ -434,7 +434,7 @@ export function createGcodeParser({ filename = '', defaultLayerHeight = 0.2, def
       const deltaE = Number.isFinite(ne) ? (absoluteExtrude ? ne - prevE : ne) : 0
 
       if (Number.isFinite(ne)) e = absoluteExtrude ? ne : prevE + ne
-      if (Number.isFinite(nz) && targetZ > z + 0.01 && !sawLayerMarker && deltaE > 0) layer++
+      if (Number.isFinite(nz) && targetZ > z + 0.01 && !sawLayerMarker && deltaE > 0 && layer < 20_000) layer++
 
       x = targetX
       y = targetY
@@ -598,6 +598,9 @@ export function parseGcodeText(text, options = {}) {
 }
 
 const meshCache = new Map()
+const inFlightMeshes = new Map()
+let activeMeshParses = 0
+const MAX_CONCURRENT_MESH_PARSES = 2
 
 export async function fetchGcodeMeshBinary({ printer, filename, cacheKey = filename, fetchImpl = fetch }) {
   const scopedCacheKey = `${printer}|${cacheKey}`
@@ -608,57 +611,88 @@ export async function fetchGcodeMeshBinary({ printer, filename, cacheKey = filen
     return cached
   }
 
-  const encoded = filename
-    .split('/')
-    .map(segment => encodeURIComponent(segment))
-    .join('/')
-  const response = await fetchImpl(`${printer}/server/files/gcodes/${encoded}`, {
-    signal: AbortSignal.timeout(45_000),
-    redirect: 'error',
-  })
-  if (!response.ok || !response.body) {
-    throw new Error(`G-Code-Datei konnte nicht geladen werden (HTTP ${response.status}).`)
+  if (inFlightMeshes.has(scopedCacheKey)) {
+    return inFlightMeshes.get(scopedCacheKey)
   }
 
-  const MAX_STREAM_BYTES = 150 * 1024 * 1024
-  const MAX_LINE_CHARS = 65_536
-  const parser = createGcodeParser({ filename })
-  const decoder = new TextDecoder('utf-8')
-  const reader = response.body.getReader()
-  let leftover = ''
-  let totalBytes = 0
+  if (activeMeshParses >= MAX_CONCURRENT_MESH_PARSES) {
+    const busyErr = new Error('Zu viele parallele G-Code-Vorschau-Berechnungen. Bitte kurz warten.')
+    busyErr.status = 429
+    throw busyErr
+  }
 
-  while (true) {
-    const { done, value } = await reader.read()
-    if (done) break
-    totalBytes += value?.byteLength ?? 0
-    if (totalBytes > MAX_STREAM_BYTES) {
-      await reader.cancel().catch(() => {})
-      throw new Error('G-Code-Datei überschreitet das Vorschau-Limit von 150 MB.')
-    }
-    const text = leftover + decoder.decode(value, { stream: true })
-    let start = 0
-    for (let i = 0; i < text.length; i++) {
-      if (text.charCodeAt(i) === 10) {
-        parser.feedLine(text.slice(start, i))
-        start = i + 1
+  const task = (async () => {
+    activeMeshParses += 1
+    try {
+      const encoded = filename
+        .split('/')
+        .map(segment => encodeURIComponent(segment))
+        .join('/')
+      const response = await fetchImpl(`${printer}/server/files/gcodes/${encoded}`, {
+        signal: AbortSignal.timeout(45_000),
+        redirect: 'error',
+      })
+      if (!response.ok || !response.body) {
+        throw new Error(`G-Code-Datei konnte nicht geladen werden (HTTP ${response.status}).`)
       }
+
+      const MAX_STREAM_BYTES = 150 * 1024 * 1024
+      const MAX_LINE_CHARS = 65_536
+      const declaredLen = Number(response.headers?.get?.('content-length'))
+      if (Number.isFinite(declaredLen) && declaredLen > MAX_STREAM_BYTES) {
+        await response.body.cancel?.().catch(() => {})
+        const limitErr = new Error('G-Code-Datei überschreitet das Vorschau-Limit von 150 MB.')
+        limitErr.status = 413
+        throw limitErr
+      }
+
+      const parser = createGcodeParser({ filename })
+      const decoder = new TextDecoder('utf-8')
+      const reader = response.body.getReader()
+      let leftover = ''
+      let totalBytes = 0
+
+      while (true) {
+        const { done, value } = await reader.read()
+        if (done) break
+        totalBytes += value?.byteLength ?? 0
+        if (totalBytes > MAX_STREAM_BYTES) {
+          await reader.cancel().catch(() => {})
+          const limitErr = new Error('G-Code-Datei überschreitet das Vorschau-Limit von 150 MB.')
+          limitErr.status = 413
+          throw limitErr
+        }
+        const text = leftover + decoder.decode(value, { stream: true })
+        let start = 0
+        for (let i = 0; i < text.length; i++) {
+          if (text.charCodeAt(i) === 10) {
+            parser.feedLine(text.slice(start, i))
+            start = i + 1
+          }
+        }
+        leftover = text.slice(start)
+        if (leftover.length > MAX_LINE_CHARS) {
+          leftover = leftover.slice(0, MAX_LINE_CHARS)
+        }
+      }
+      leftover += decoder.decode()
+      if (leftover) parser.feedLine(leftover)
+
+      const binary = encodeGcodeMeshBinary(parser.finalize())
+
+      meshCache.set(scopedCacheKey, binary)
+      while (meshCache.size > MAX_CACHE_ENTRIES) {
+        const oldestKey = meshCache.keys().next().value
+        meshCache.delete(oldestKey)
+      }
+
+      return binary
+    } finally {
+      activeMeshParses = Math.max(0, activeMeshParses - 1)
+      inFlightMeshes.delete(scopedCacheKey)
     }
-    leftover = text.slice(start)
-    if (leftover.length > MAX_LINE_CHARS) {
-      leftover = leftover.slice(0, MAX_LINE_CHARS)
-    }
-  }
-  leftover += decoder.decode()
-  if (leftover) parser.feedLine(leftover)
+  })()
 
-  const binary = encodeGcodeMeshBinary(parser.finalize())
-
-  meshCache.set(scopedCacheKey, binary)
-  while (meshCache.size > MAX_CACHE_ENTRIES) {
-    const oldestKey = meshCache.keys().next().value
-    meshCache.delete(oldestKey)
-  }
-
-  return binary
+  inFlightMeshes.set(scopedCacheKey, task)
+  return task
 }

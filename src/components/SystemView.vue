@@ -154,7 +154,9 @@ onBeforeUnmount(() => {
             v-if="item.id === 'config' && configEditor.isDirty.value"
             class="nav-dirty-dot"
             :title="t('Ungespeicherte Änderungen')"
-          />
+          >
+            <span class="sr-only">{{ t('Ungespeicherte Änderungen') }}</span>
+          </span>
         </button>
       </div>
 

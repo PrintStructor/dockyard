@@ -578,7 +578,7 @@ test('control clears job cleanly instead of locking uncertain when a restartsKli
           webhooks: { state: 'ready' },
           print_stats: { state: 'standby' },
           idle_timeout: { state: 'Idle' },
-          toolhead: { homed_axes: 'xyz' },
+          toolhead: { homed_axes: 'xyz', position: [150, 150, 50, 0] },
           toolchanger: { has_detection: true, tool_number: 0, detected_tool_number: 0, status: 'ready' },
           configfile: { settings: { 'gcode_macro nudge_calibrate_ring_xy': {} } },
         },
@@ -689,7 +689,7 @@ test('control allows calibrate_beacon_abort while calibrate_beacon_all_z holds c
           webhooks: { state: 'ready' },
           print_stats: { state: 'standby' },
           idle_timeout: { state: batchRunning ? 'Printing' : 'Idle' },
-          toolhead: { homed_axes: 'xyz' },
+          toolhead: { homed_axes: 'xyz', position: [150, 150, 50, 0] },
           toolchanger: { has_detection: true, tool_number: 0, detected_tool_number: 0, status: 'ready' },
           'gcode_macro _BEACON_BATCH_STATE': { running: batchRunning },
           configfile: {

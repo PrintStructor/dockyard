@@ -131,7 +131,11 @@ const canUploadAndPrint = computed(
     !props.status?.loadWatchActive &&
     props.status?.idleState !== 'Printing' &&
     !props.status?.detectionConflict &&
-    props.status?.toolchangerState !== 'error',
+    (!props.status?.detectionMismatch ||
+      props.status?.homingCanInitialize ||
+      (props.status?.toolchangerState === 'uninitialized' && props.status?.active == null && props.status?.detected != null)) &&
+    props.status?.toolchangerState !== 'error' &&
+    props.status?.toolchangerState !== 'changing',
 )
 
 const printStartReason = computed(() => {
@@ -472,6 +476,7 @@ const canPreheatFromGcode = computed(
     props.status?.klipperState === 'ready' &&
     !props.pending &&
     !props.status?.control?.job &&
+    !props.status?.loadWatchActive &&
     !isPrintActive.value &&
     props.status?.idleState !== 'Printing',
 )
@@ -1026,6 +1031,7 @@ function selectRecentJob(filename) {
 watch(selectedFile, filename => {
   closeThumbnail()
   resetStartConfirm()
+  resetGcodePreheatConfirm()
   loadSelectedFile(filename)
 })
 
@@ -1065,6 +1071,7 @@ onMounted(() => {
 onBeforeUnmount(() => {
   fetchAbort?.abort()
   resetStartConfirm()
+  resetGcodePreheatConfirm()
   resetDeleteConfirm()
   resetDeleteDirConfirm()
 })
